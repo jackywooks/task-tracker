@@ -12,9 +12,18 @@ const PANE = {
   props: { title: 'T', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
 } as const
 
+// store.get throws this many times first (a store that fails to read at startup)
+const failing = { gets: 0 }
+
 const memory = (on: On, entries: Record<string, unknown> = {}) => {
   const map = new Map<string, unknown>(Object.entries(entries))
-  on('store.get', (_, e) => ({ value: map.get((e as unknown as { key: string }).key) }))
+  on('store.get', (_, e) => {
+    if (failing.gets > 0) {
+      failing.gets--
+      throw new Error('store unreadable')
+    }
+    return { value: map.get((e as unknown as { key: string }).key) }
+  })
   on('store.set', (_, e) => {
     const x = e as unknown as { key: string; value: unknown }
     map.set(x.key, JSON.parse(JSON.stringify(x.value)))
@@ -46,7 +55,7 @@ const engine = (on: On, id = 's1') => {
 type Dollar = any // eslint-disable-line @typescript-eslint/no-explicit-any
 
 // The bottom of every chain a test drives, then the session start that loads the plugin
-const boot = async ($: Dollar, on: On, entries: Record<string, unknown> = {}, extra?: { reportExtra?: Record<string, unknown>; onCompact?: (e: unknown) => void; onFill?: (text: string) => void; onSubmit?: () => void }) => {
+const boot = async ($: Dollar, on: On, entries: Record<string, unknown> = {}, extra?: { reportExtra?: Record<string, unknown>; onCompact?: (e: unknown) => void; onFill?: (text: string) => void; onSubmit?: () => void; mountFirst?: boolean }) => {
   const map = memory(on, entries)
   engine(on)
   on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
@@ -70,6 +79,10 @@ const boot = async ($: Dollar, on: On, entries: Record<string, unknown> = {}, ex
     extra?.onCompact?.(e)
     return { skip: 'test' } as never
   })
+  if (extra?.mountFirst) {
+    const early = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await early.unmount()
+  }
   await $.session.start({ cwd: '/work/alpha', surface: 'terminal', isInteractive: true })
 
   return map
@@ -707,4 +720,50 @@ test('option and "Review R#" buttons only fill the prompt box, nothing is sent',
   expect(filled).toEqual(['go A', 'B', 'Review R2'])
   expect(sent).toBe(0)
   await ui.unmount()
+})
+
+test('a store read that fails at session start never deletes or overwrites the saved pane', async ($, on) => {
+  const rec = {
+    v: 1,
+    repo: 'alpha',
+    cwd: '/work/alpha',
+    sessionName: 'n',
+    savedAt: Date.now(),
+    data: {
+      ...emptyData(),
+      topics: [{ id: '1', title: 'precious topic', status: 'doing' }],
+      queue: [{ id: 'R1', source: 'claude', title: 'open', state: 'asking', replies: [{ text: 'my words', at: 1 }], createdAt: 1 }],
+      queueSeq: 1,
+    },
+  }
+  failing.gets = 1
+  const map = await boot($, on, { 'session:s1': rec })
+  failing.gets = 0
+  // the failed start left the record alone
+  expect(map.has('session:s1')).toBe(true)
+  expect(data(map)?.topics[0]?.title).toBe('precious topic')
+  // the next call retries the restore and gets the saved pane back; the record still holds it
+  await call($, 'set_session', { summary: 'later' })
+  expect(data(map)?.topics[0]?.title).toBe('precious topic')
+  expect(item(map, 'R1')?.replies.map(r => r.text)).toEqual(['my words'])
+  expect(data(map)?.summary).toBe('later')
+})
+
+test('an in-place reload whose pane draws before session.start still migrates old asks, exactly once', async ($, on) => {
+  const old = {
+    v: 1,
+    repo: 'alpha',
+    cwd: '/work/alpha',
+    sessionName: 'n',
+    savedAt: Date.now(),
+    data: { topics: [{ id: '1', title: 'waiting topic', status: 'waiting', asks: ['ship it?'] }], summary: 's' },
+  }
+  const map = await boot($, on, { 'session:s1': old }, { mountFirst: true })
+  await call($, 'set_session', { summary: 'x' })
+  expect(queueOf(map).map(i => [i.id, i.question])).toEqual([['R1', 'ship it?']])
+  await call($, 'set_topics', { topics: [{ id: '1', line: 'again' }] })
+  await call($, 'review_queue', { close: { id: 'R1', decision: 'yes' } })
+  await call($, 'set_session', { summary: 'y' })
+  expect(queueOf(map).map(i => i.id)).toEqual(['R1'])
+  expect(item(map, 'R1')?.state).toBe('done')
 })

@@ -614,12 +614,16 @@ let stopReasonsOn = true
 async function migrateLive($: EngineInterface): Promise<void> {
   if (toData(await read($, queue)).migrated) return
   const list = await read($, topics)
+  let added = 0
   await update($, queue, cur => {
     const d = toData(cur)
+    const before = d.items.length
     migrateAsks(d, Date.now(), list)
+    added = d.items.length - before
     return d
   })
-  await requestSave($)
+  // nothing moved in: nothing to save (a save of a pane that is empty because it could not be read would delete the record)
+  if (added > 0) await requestSave($)
 }
 
 async function snapshot($: EngineInterface): Promise<PaneData> {
@@ -656,7 +660,11 @@ async function applyData($: EngineInterface, d: PaneData): Promise<void> {
   await update($, updatedAt, () => d.updatedAt)
 }
 
+// The saved pane could not be read at start: until a later attempt reads it, nothing is written over it or deleted
+let restoreFailed = false
+
 async function writeNow($: EngineInterface): Promise<void> {
+  if (restoreFailed) return
   const at = await whereAmI($)
   if (at.sessionId === '' || at.sessionId === at.sessionName) return
   const data = await snapshot($)
@@ -702,24 +710,37 @@ function requestSave($: EngineInterface): Promise<void> {
 // (a hot reload) are never overwritten. No record under this session's id: offer the newest record of the same repo
 // and working directory (see pickFallback) as a button, never silently.
 function ensureRestored($: EngineInterface, cfg: Persist): Promise<void> {
-  restoring ??= restoreStored($, cfg).then(() => migrateLive($).catch(() => undefined))
+  // A failed attempt (no session id yet, the store unreadable, a write refused while drawing) is not remembered: the next
+  // call tries again, and old asks are migrated only after a restore that worked
+  restoring ??= (async () => {
+    const ok = await restoreStored($, cfg)
+    restoreFailed = !ok
+    if (ok) {
+      try {
+        await migrateLive($)
+      } catch {
+        restoring = undefined
+      }
+    } else restoring = undefined
+  })()
 
   return restoring
 }
 
-async function restoreStored($: EngineInterface, cfg: Persist): Promise<void> {
+// true when the pane is as it should be (restored, nothing to restore, or already holding data); false to try again later
+async function restoreStored($: EngineInterface, cfg: Persist): Promise<boolean> {
   {
     try {
       const at = await whereAmI($)
-      if (at.sessionId === '' || at.sessionId === at.sessionName) return
-      if (!isEmptyData(await snapshot($))) return
+      if (at.sessionId === '' || at.sessionId === at.sessionName) return false
+      if (!isEmptyData(await snapshot($))) return true
       const exact = toRecord(await $.store.get(RECORD_PREFIX + at.sessionId))
       if (exact !== undefined && !isEmptyData(exact.data)) {
         await applyData($, exact.data)
         await update($, restoredNote, () => parkedStamp(exact.savedAt))
-        return
+        return true
       }
-      if (clearedHere) return
+      if (clearedHere) return true
       const cwd = await $.session.cwd().catch(() => '')
       const pick = pickFallback(await loadRecords($), {
         repo: at.repo,
@@ -733,8 +754,10 @@ async function restoreStored($: EngineInterface, cfg: Persist): Promise<void> {
           { id: pick.id, savedAt: pick.rec.savedAt, topics: pick.rec.data.topics.length },
         ])
       }
+      return true
     } catch {
-      // display only: the pane works without a restore
+      // the pane works without a restore, and the saved one is left alone until a later attempt reads it
+      return false
     }
   }
 }
