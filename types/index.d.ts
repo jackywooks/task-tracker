@@ -57,6 +57,40 @@ export type AgentRun = {
   summary?: string[]
 }
 
+// Review queue: everything the user still has to go through, one item at a time.
+// new: not reviewed yet · asking: being gone through with the user now (at most one) · done: reviewed · dropped: needs no review
+export type QueueState = 'new' | 'asking' | 'done' | 'dropped'
+
+export type QueueItem = {
+  // R1, R2, ... only ever increasing, never reused
+  id: string
+  // agent: a subagent's result (queued automatically) · claude: a question Claude raised itself
+  source: 'agent' | 'claude'
+  title: string
+  topic?: string
+  agentId?: string
+  runKey?: string
+  // how the agent ended, when it did not complete
+  outcome?: 'failed' | 'stopped'
+  // the agent's own text, cut to a limit
+  report?: string
+  // short result points, written by Claude
+  points?: string[]
+  question?: string
+  options?: AskOption[]
+  urgent?: boolean
+  state: QueueState
+  // the user's own words while the item was being asked
+  replies: { text: string; at: number }[]
+  // how many of the replies Claude has already dealt with (kept the item open after them)
+  seen?: number
+  decision?: string
+  reason?: string
+  createdAt: number
+  askedAt?: number
+  closedAt?: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'task-tracker': {
@@ -65,6 +99,9 @@ declare module 'claude-code' {
       updatedAt: string
       expanded: string[]
       agents: AgentRun[]
+      queue: QueueItem[]
+      queueSeq: number
+      queueRound: { handled: boolean; closedAsking: boolean }
       summary: string
       testing: SessionLink[]
       created: SessionLink[]

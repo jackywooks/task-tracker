@@ -1,7 +1,7 @@
 {
   "name": "task-tracker",
-  "version": "0.11.0",
-  "description": "Side pane that records the current session: one card per topic (what was decided, produced, still pending), questions for you on top, a session summary, URLs under test and links to what was created, subagents with their results, and parked prompts (questions saved to ask later, shared by all repos)",
+  "version": "0.12.0",
+  "description": "Side pane that records the current session: one card per topic (what was decided, produced, still pending), a review queue (subagent results and questions, gone through with you one at a time), a session summary, URLs under test and links to what was created, subagents with their results, and parked prompts (questions saved to ask later, shared by all repos)",
   "keywords": [
     "panel",
     "topics",
@@ -36,8 +36,14 @@
     },
     "asksOnTop": {
       "type": "boolean",
-      "title": "Show questions on top",
-      "description": "Collect every open question for you in a \"Needs you\" section at the top of the pane.",
+      "title": "Show review queue on top",
+      "description": "Show the review queue (the item being gone through, the ones waiting for you, the reviewed ones) at the top of the pane.",
+      "default": true
+    },
+    "enforceQueue": {
+      "type": "boolean",
+      "title": "Enforce the review queue",
+      "description": "When on, a reply that leaves review-queue work undone (agent results without points, your reply to the open item not dealt with, the next item not asked after one was closed) is sent back to Claude once, with what to do. Off: the queue is only recorded.",
       "default": true
     },
     "showSummary": {
