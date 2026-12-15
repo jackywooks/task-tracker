@@ -77,11 +77,16 @@ export type QueueItem = {
   // short result points, written by Claude
   points?: string[]
   question?: string
+  // the ask text this item was made from (set_topics asks[]), the dedupe key even after the question is reworded
+  askText?: string
   options?: AskOption[]
   urgent?: boolean
+  // an agent result that arrived but no model request has been made since
+  unsent?: true
   state: QueueState
   // the user's own words while the item was being asked
-  replies: { text: string; at: number }[]
+  // unsent: arrived, but no model request has been made since (so the model has not seen it yet)
+  replies: { text: string; at: number; unsent?: true }[]
   // how many of the replies Claude has already dealt with (kept the item open after them)
   seen?: number
   decision?: string
@@ -99,9 +104,8 @@ declare module 'claude-code' {
       updatedAt: string
       expanded: string[]
       agents: AgentRun[]
-      queue: QueueItem[]
-      queueSeq: number
-      queueRound: { handled: boolean; closedAsking: boolean }
+      // items, id counter, this round's flags and whether old asks were already moved in, all in one atom so they change together
+      queue: { items: QueueItem[]; seq: number; round: { handled: boolean; closedAsking: boolean; paused: boolean }; migrated: boolean }
       summary: string
       testing: SessionLink[]
       created: SessionLink[]

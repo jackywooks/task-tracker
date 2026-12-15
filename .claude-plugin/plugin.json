@@ -43,7 +43,7 @@
     "enforceQueue": {
       "type": "boolean",
       "title": "Enforce the review queue",
-      "description": "When on, a reply that leaves review-queue work undone (agent results without points, your reply to the open item not dealt with, the next item not asked after one was closed) is sent back to Claude once, with what to do. Off: the queue is only recorded.",
+      "description": "Write what Claude still owes the review queue (results without points, your reply not dealt with, the next item not asked) into the saved pane record as data.stopReasons, for a Stop hook of your own to read. Off: always empty.",
       "default": true
     },
     "showSummary": {

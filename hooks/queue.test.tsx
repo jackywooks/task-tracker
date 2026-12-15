@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import { CLOSED_KEEP, isUserPrompt } from './queue'
+import { CLOSED_KEEP, isUserPrompt, migrateAsks, toQueueData } from './queue'
 import { MAX_RECORD_CHARS, capRecord, emptyData, toRecord } from './persist'
 import type { PaneRecord } from './persist'
 
@@ -51,7 +51,9 @@ const boot = async ($: Dollar, on: On, entries: Record<string, unknown> = {}, ex
   engine(on)
   on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
   on('agent.report', (_, e) => ({ text: e.text, ...extra?.reportExtra }) as never)
-  on('classic.Stop', () => ({}))
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [] } as never
+  })
   on('agent.spawn', (_, e) => ({ agentId: e.resume?.agentId ?? 'ag-1', model: 'claude-sonnet-5-5' }) as never)
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('prompt.read', () => ({ value: { text: '' } }) as never)
@@ -82,7 +84,13 @@ const report = ($: Dollar, agentId: string, text: string, extra: Record<string, 
 const submit = ($: Dollar, text: string, asUser: boolean): Promise<{ text: string }> =>
   $.prompt.submit({ text, ...(asUser ? { asUser: true } : {}) })
 
-const stop = ($: Dollar, active = false): Promise<{ block?: string }> => $.classic.Stop({ stop_hook_active: active })
+// A model request of the main loop: whatever arrived before it is now in front of the model
+const step = async ($: Dollar, agentId?: string) => {
+  const stream = $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1, ...(agentId !== undefined ? { agentId } : {}) })
+  for await (const _chunk of stream) void _chunk
+  await stream.result
+}
+const owed = (map: Map<string, unknown>): string[] => data(map)?.stopReasons ?? []
 
 const spawn = ($: Dollar, extra: Record<string, unknown> = {}, description = 'build it') =>
   $.agent.spawn({
@@ -277,7 +285,8 @@ test("set_topics asks enter the queue once; replacing or clearing asks keeps the
   await call($, 'review_queue', { close: [{ id: 'R1', decision: 'no' }] })
   const resend = await call($, 'set_topics', { topics: [{ id: '1', asks: ['plain question', 'another'] }] })
   expect(queueOf(map).map(i => i.id)).toEqual(['R1', 'R2', 'R3'])
-  expect(resend.result).not.toMatch(/R1 "plain/)
+  expect(resend.result).toMatch(/Not queued again, the same question is already closed: R1 "plain question" \(decided: no\)/)
+  expect(resend.result).not.toMatch(/Unfinished[^\n]*R1/)
 })
 
 test('the pane: open item on top with its state, waiting ones, reviewed ones folded; asks are not shown twice', async ($, on) => {
@@ -327,83 +336,220 @@ test("the user's own words are recorded on the open item; system messages are no
   await ui.unmount()
 })
 
-test('Stop (a): agent results without points block, naming the call; stop_hook_active lets it go', async ($, on) => {
-  await boot($, on)
-  await report($, 'a1', 'one')
-  const blocked = await stop($)
-  expect(blocked.block).toMatch(/R1/)
-  expect(blocked.block).toMatch(/review_queue/)
-  expect(blocked.block).toMatch(/points/)
-  expect((await stop($, true)).block).toBeUndefined()
+test('owed (a): a delivered agent result with no points is owed, with an excerpt; an unsent one is not; update returns the excerpt', async ($, on) => {
+  const map = await boot($, on)
+  await report($, 'a1', 'the result says tests pass')
+  // it arrived but no model request has been made since: nothing is owed yet
+  expect(owed(map)).toEqual([])
+  await step($)
+  expect(owed(map).length).toBe(1)
+  expect(owed(map)[0]).toMatch(/R1 \(the result says tests pass\)/)
+  expect(owed(map)[0]).toMatch(/review_queue update/)
+  // a model request of a subagent does not deliver anything
+  await report($, 'a2', 'second')
+  await step($, 'child')
+  expect(owed(map)[0]).not.toMatch(/R2/)
 
-  await call($, 'review_queue', { update: { id: 'R1', points: ['p'] } })
-  expect((await stop($)).block).toBeUndefined()
-  // a result you dropped with a reason is not waiting for points either
-  await report($, 'a2', 'two')
+  const upd = await call($, 'review_queue', { update: { id: 'R1', points: ['p'] } })
+  expect(upd.result).toMatch(/The agent's result, for the points: the result says tests pass/)
+  expect(owed(map)).toEqual([])
+  // dropped with a reason is not owed either
+  await step($)
+  expect(owed(map)[0]).toMatch(/R2/)
   await call($, 'review_queue', { drop: { id: 'R2', reason: 'internal review' } })
-  expect((await stop($)).block).toBeUndefined()
+  expect(owed(map)).toEqual([])
 })
 
-test('Stop (b): a reply to the open item with no close / drop / keep this round blocks; keep or close satisfies it', async ($, on) => {
-  await boot($, on)
+test('owed (b): a reply the model has seen and nothing dealt with is owed; a late one is not; keep only covers what was seen', async ($, on) => {
+  const map = await boot($, on)
   await report($, 'a1', 'one')
   await call($, 'review_queue', { update: { id: 'R1', points: ['p'] }, ask: 'R1' })
-  expect((await stop($)).block).toBeUndefined()
+  expect(owed(map)).toEqual([])
 
   await submit($, 'what do you mean?', true)
-  const blocked = await stop($)
-  expect(blocked.block).toMatch(/R1 is open with the user and they replied/)
-  expect(blocked.block).toMatch(/close.*drop.*keep/)
-  // the round ends when it is let through
-  expect((await stop($, true)).block).toBeUndefined()
+  // typed while the turn was ending: not in front of the model yet
+  expect(owed(map)).toEqual([])
+  await step($)
+  expect(owed(map)[0]).toMatch(/R1 is open with the user and they replied \("what do you mean\?"\)/)
 
-  await submit($, 'what do you mean?', true)
+  // a second reply arrives, then the model keeps the item: only the first reply counts as dealt with
+  await submit($, 'yes ship it', true)
   await call($, 'review_queue', { keep: { id: 'R1', reason: 'it was a question back' } })
-  expect((await stop($)).block).toBeUndefined()
-  // the next reply is a new round
-  await submit($, 'ok, ship it', true)
-  expect((await stop($)).block).toMatch(/replied/)
+  expect(owed(map)).toEqual([])
+  await step($)
+  expect(owed(map)[0]).toMatch(/"yes ship it"/)
   await call($, 'review_queue', { close: { id: 'R1', decision: 'ship' } })
-  expect((await stop($)).block).toBeUndefined()
+  expect(owed(map)).toEqual([])
 })
 
-test('Stop (c): closing the open item with others waiting blocks until the next is asked', async ($, on) => {
-  await boot($, on)
+test('owed (c): closing the open item with others waiting is owed until the next is asked or the queue is paused', async ($, on) => {
+  const map = await boot($, on)
   await report($, 'a1', 'one')
   await report($, 'a2', 'two')
-  await call($, 'review_queue', { update: [{ id: 'R1', points: ['p'] }, { id: 'R2', points: ['q'] }], ask: 'R1' })
+  await report($, 'a3', 'three')
+  await call($, 'review_queue', { update: [{ id: 'R1', points: ['p'] }, { id: 'R2', points: ['q'] }, { id: 'R3', points: ['r'] }], ask: 'R1' })
   await submit($, 'fine', true)
+  await step($)
   await call($, 'review_queue', { close: { id: 'R1', decision: 'fine' } })
-  const blocked = await stop($)
-  expect(blocked.block).toMatch(/R2 is next of 1 not yet reviewed/)
-  expect(blocked.block).toMatch(/review_queue ask R2/)
+  expect(owed(map)[0]).toMatch(/R2 is next of 2 not yet reviewed/)
+  expect(owed(map)[0]).toMatch(/review_queue ask R2/)
+  expect(owed(map)[0]).toMatch(/pause/)
 
   await call($, 'review_queue', { ask: 'R2' })
-  expect((await stop($)).block).toBeUndefined()
-  // closing the last one with nothing waiting does not block
-  await submit($, 'fine too', true)
-  await call($, 'review_queue', { close: { id: 'R2', decision: 'fine' } })
-  expect((await stop($)).block).toBeUndefined()
+  expect(owed(map)).toEqual([])
+  await submit($, 'fine, but leave the rest for later', true)
+  await step($)
+  const out = await call($, 'review_queue', { close: { id: 'R2', decision: 'fine' }, pause: 'the user wants to stop here' })
+  expect(out.result).toMatch(/Paused: the user wants to stop here/)
+  expect(owed(map)).toEqual([])
+  // asking again ends the pause
+  await call($, 'review_queue', { ask: 'R3' })
+  await submit($, 'ok', true)
+  await step($)
+  await call($, 'review_queue', { close: { id: 'R3', decision: 'ok' } })
+  expect(owed(map)).toEqual([])
 })
 
-test("Stop lists every problem at once, and leaves a subagent's stop alone", async ($, on) => {
-  await boot($, on)
+test('owed lists every problem at once and is always a (possibly empty) array in the saved record', async ($, on) => {
+  const map = await boot($, on)
   await report($, 'a1', 'one')
+  expect(data(map)?.stopReasons).toEqual([])
   await report($, 'a2', 'two')
   await call($, 'review_queue', { update: { id: 'R1', points: ['p'] }, ask: 'R1' })
   await submit($, 'reply', true)
-  const blocked = await stop($)
-  expect(blocked.block).toMatch(/R2: agent result/)
-  expect(blocked.block).toMatch(/R1 is open with the user and they replied/)
-  const sub: { block?: string } = await $.classic.Stop({ stop_hook_active: false, agent_id: 'child' })
-  expect(sub.block).toBeUndefined()
+  await step($)
+  expect(owed(map).length).toBe(2)
+  expect(owed(map)[0]).toMatch(/R2/)
+  expect(owed(map)[1]).toMatch(/R1 is open with the user and they replied/)
+  expect(typeof toRecord(map.get('session:s1'))).toBe('object')
+  expect(typeof (map.get('session:s1') as { savedAt: number }).savedAt).toBe('number')
 })
 
-test('enforceQueue off: the queue is recorded, nothing is blocked', { options: { enforceQueue: false } }, async ($, on) => {
+test('enforceQueue off: the queue is recorded, nothing is owed', { options: { enforceQueue: false } }, async ($, on) => {
   const map = await boot($, on)
   await report($, 'a1', 'one')
-  expect((await stop($)).block).toBeUndefined()
+  await step($)
+  expect(owed(map)).toEqual([])
+  expect(data(map)?.stopReasons).toEqual([])
   expect(item(map, 'R1')?.state).toBe('new')
+})
+
+test('there is no classic.Stop hook in the plugin', async ($, on) => {
+  await boot($, on)
+  const out: { block?: string } = await $.classic.Stop({ stop_hook_active: false }).catch(() => ({}))
+  expect(out.block).toBeUndefined()
+})
+
+test('a subagent cannot use the queue (also one that was handed the report note)', async ($, on) => {
+  const map = await boot($, on)
+  await report($, 'a1', 'one')
+  await call($, 'review_queue', { ask: 'R1' })
+  const out = await call($, 'review_queue', { close: { id: 'R1', decision: 'sneaky' }, agentId: 'child' })
+  expect(out.result).toMatch(/Nothing changed.*subagent/)
+  expect(item(map, 'R1')?.state).toBe('asking')
+  // a subagent's set_topics asks do not feed the queue
+  await call($, 'set_topics', { topics: [{ id: '9', title: 't', asks: ['sub question'] }], agentId: 'child' })
+  expect(queueOf(map).length).toBe(1)
+})
+
+test('overlapping changes do not overwrite each other', async ($, on) => {
+  const map = await boot($, on)
+  await Promise.all([report($, 'a1', 'one'), report($, 'a2', 'two'), report($, 'a3', 'three')])
+  expect(queueOf(map).map(i => i.id).sort()).toEqual(['R1', 'R2', 'R3'])
+  expect(new Set(queueOf(map).map(i => i.agentId)).size).toBe(3)
+
+  // a reply and a report at once
+  await call($, 'review_queue', { ask: 'R1' })
+  await Promise.all([submit($, 'my reply', true), report($, 'a4', 'four')])
+  expect(item(map, 'R1')?.replies.map(r => r.text)).toEqual(['my reply'])
+  expect(queueOf(map).length).toBe(4)
+
+  // a close and a report at once
+  await Promise.all([call($, 'review_queue', { close: { id: 'R1', decision: 'done it' } }), report($, 'a5', 'five')])
+  expect(item(map, 'R1')?.state).toBe('done')
+  expect(item(map, 'R1')?.decision).toBe('done it')
+  expect(queueOf(map).length).toBe(5)
+
+  // three reports, an add and a prompt at once
+  await call($, 'review_queue', { ask: 'R2' })
+  await Promise.all([
+    report($, 'a6', 'six'),
+    report($, 'a7', 'seven'),
+    report($, 'a8', 'eight'),
+    call($, 'review_queue', { add: { title: 'mine' } }),
+    submit($, 'another reply', true),
+  ])
+  expect(queueOf(map).length).toBe(9)
+  expect(new Set(queueOf(map).map(i => i.id)).size).toBe(9)
+  expect(item(map, 'R2')?.replies.map(r => r.text)).toEqual(['another reply'])
+})
+
+test('/clear overlapping a report does not bring the old queue back', async ($, on) => {
+  const map = await boot($, on)
+  await report($, 'a1', 'one')
+  await report($, 'a2', 'two')
+  await Promise.all([$.session.end({ reason: 'clear', sessionId: 's1' }), settle()])
+  await settle()
+  const ids = queueOf(map).map(i => i.id)
+  expect(ids.includes('R1')).toBe(false)
+  expect(ids.includes('R2')).toBe(false)
+})
+
+test('an old pane: the asks of its unfinished topics move into the queue once', async ($, on) => {
+  const old = {
+    v: 1,
+    repo: 'alpha',
+    cwd: '/work/alpha',
+    sessionName: 'n',
+    savedAt: Date.now(),
+    data: {
+      topics: [
+        { id: '1', title: 'waiting topic', status: 'waiting', asks: ['ship it?', { question: 'which?', options: [{ label: 'A' }] }] },
+        { id: '2', title: 'done topic', status: 'done', asks: ['old question'] },
+      ],
+      summary: 's',
+    },
+  }
+  const map = await boot($, on, { 'session:s1': old })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const texts = (await ui.findAll({ type: 'Button' })).map((b: { text?: string }) => b.text ?? '')
+  expect(texts.some((t: string) => /R1 · ship it\?/.test(t))).toBe(true)
+  await ui.unmount()
+  // a later set_topics with the same asks, or without asks, does not queue them again
+  await call($, 'set_topics', { topics: [{ id: '1', asks: ['ship it?'] }] })
+  await call($, 'set_topics', { topics: [{ id: '1', line: 'x' }] })
+  expect(queueOf(map).map(i => [i.id, i.topic, i.question])).toEqual([
+    ['R1', '1', 'ship it?'],
+    ['R2', '1', 'which?'],
+  ])
+})
+
+test('migrateAsks runs once (live state of a plugin updated in place)', () => {
+  const d = toQueueData([], 0, undefined, false)
+  const topics = [
+    { id: '1', title: 't', status: 'waiting', asks: ['q1'] },
+    { id: '2', title: 'd', status: 'done', asks: ['q2'] },
+    { id: '3', title: 'n', status: 'doing' },
+  ]
+  migrateAsks(d, 1, topics)
+  expect(d.items.map(i => i.question)).toEqual(['q1'])
+  expect(d.migrated).toBe(true)
+  migrateAsks(d, 2, [...topics, { id: '4', title: 'x', status: 'waiting', asks: ['q4'] }])
+  expect(d.items.length).toBe(1)
+})
+
+test('a reworded question is not queued again when the topic sends its original asks; a re-run drops the old question', async ($, on) => {
+  const map = await boot($, on)
+  await call($, 'set_topics', { topics: [{ id: '1', title: 'T', status: 'waiting', asks: ['merge it?'] }] })
+  await call($, 'review_queue', { update: { id: 'R1', question: 'merge it now, after the tests?' } })
+  await call($, 'set_topics', { topics: [{ id: '1', asks: ['merge it?'] }] })
+  expect(queueOf(map).length).toBe(1)
+
+  await report($, 'a1', 'first')
+  await call($, 'review_queue', { update: { id: 'R2', points: ['p'], question: 'fix tests?', options: [{ label: 'yes' }] } })
+  await report($, 'a1', 'tests pass now')
+  expect(item(map, 'R2')?.question).toBeUndefined()
+  expect(item(map, 'R2')?.options).toBeUndefined()
 })
 
 test('the queue is saved with the pane, replies included', async ($, on) => {
@@ -528,10 +674,15 @@ test('which prompts count as the user\'s own words', () => {
   expect(isUserPrompt(o('bridge'))).toBe(true)
   expect(isUserPrompt(o('sdk'))).toBe(true)
   expect(isUserPrompt(o('plugin', { name: 'p', asUser: true }))).toBe(true)
-  for (const kind of ['task-notification', 'scheduled-trigger', 'peer', 'peer-send-message', 'projects-relay', 'channel', 'coordinator', 'observer', 'auto-continuation', 'unclassified']) {
+  for (const kind of ['task-notification', 'scheduled-trigger', 'peer', 'peer-send-message', 'projects-relay', 'channel', 'coordinator', 'observer', 'auto-continuation']) {
     expect(isUserPrompt(o(kind))).toBe(false)
   }
   expect(isUserPrompt(o('plugin', { name: 'p' }))).toBe(false)
+  // unclassified (a same-user socket) is the user's unless the text has a known system shape
+  expect(isUserPrompt({ ...o('unclassified'), text: 'ship it' })).toBe(true)
+  for (const head of ['<task-notification>x', '  <agent-message from="a">', 'Another Claude session sent a message: hi', '[SYSTEM NOTIFICATION] ping']) {
+    expect(isUserPrompt({ ...o('unclassified'), text: head })).toBe(false)
+  }
   expect(isUserPrompt({ ...o('composer'), isMeta: true })).toBe(false)
   expect(isUserPrompt({ ...o('composer'), command: { name: 'tracker' } })).toBe(false)
 })

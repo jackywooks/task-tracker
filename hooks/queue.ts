@@ -1,4 +1,6 @@
-import type { AskOption, QueueItem, QueueState } from '../types'
+import type { Ask, AskOption, QueueItem, QueueState } from '../types'
+
+import { askOptions, askText } from './merges'
 
 // Review queue logic, pure: no engine, no atoms. register.tsx reads the atoms into a QueueData, calls these, writes it back.
 
@@ -10,8 +12,11 @@ export const POINTS_MAX = 8
 // Reviewed / dropped items kept for the "Reviewed" section; unfinished items are never cut
 export const CLOSED_KEEP = 50
 
-export type QueueRound = { handled: boolean; closedAsking: boolean }
-export type QueueData = { items: QueueItem[]; seq: number; round: QueueRound }
+// Flags of the current round (from the user's last prompt): something was kept / closed / dropped, the open item was closed, the
+// user asked to stop going through the rest
+export type QueueRound = { handled: boolean; closedAsking: boolean; paused: boolean }
+export type QueueData = { items: QueueItem[]; seq: number; round: QueueRound; migrated: boolean }
+export const emptyRound = (): QueueRound => ({ handled: false, closedAsking: false, paused: false })
 
 const STATES: QueueState[] = ['new', 'asking', 'done', 'dropped']
 
@@ -58,11 +63,12 @@ export function toQueueItem(raw: unknown): QueueItem | undefined {
     state: o.state as QueueState,
     replies: (Array.isArray(o.replies) ? o.replies : []).flatMap(r => {
       const x = r as Record<string, unknown> | null
-      return x && typeof x.text === 'string' && typeof x.at === 'number' ? [{ text: x.text, at: x.at }] : []
+      if (!x || typeof x.text !== 'string' || typeof x.at !== 'number') return []
+      return [x.unsent === true ? { text: x.text, at: x.at, unsent: true as const } : { text: x.text, at: x.at }]
     }),
     createdAt: typeof o.createdAt === 'number' ? o.createdAt : 0,
   }
-  for (const key of ['topic', 'agentId', 'runKey', 'report', 'question', 'decision', 'reason'] as const) {
+  for (const key of ['topic', 'agentId', 'runKey', 'report', 'question', 'askText', 'decision', 'reason'] as const) {
     if (typeof o[key] === 'string' && o[key] !== '') item[key] = o[key] as string
   }
   if (o.outcome === 'failed' || o.outcome === 'stopped') item.outcome = o.outcome
@@ -71,6 +77,7 @@ export function toQueueItem(raw: unknown): QueueItem | undefined {
   const options = toOptions(o.options)
   if (options.length > 0) item.options = options
   if (o.urgent === true) item.urgent = true
+  if (o.unsent === true) item.unsent = true
   if (typeof o.seen === 'number' && o.seen > 0) item.seen = o.seen
   for (const key of ['askedAt', 'closedAt'] as const) {
     if (typeof o[key] === 'number') item[key] = o[key] as number
@@ -79,7 +86,7 @@ export function toQueueItem(raw: unknown): QueueItem | undefined {
   return item
 }
 
-export function toQueueData(items: unknown, seq: unknown, round: unknown): QueueData {
+export function toQueueData(items: unknown, seq: unknown, round: unknown, migrated: unknown = false): QueueData {
   const list = (Array.isArray(items) ? items : []).map(toQueueItem).filter((x): x is QueueItem => x !== undefined)
   const r = round && typeof round === 'object' ? (round as Record<string, unknown>) : {}
   const top = list.reduce((n, i) => Math.max(n, num(i.id)), 0)
@@ -87,7 +94,8 @@ export function toQueueData(items: unknown, seq: unknown, round: unknown): Queue
   return {
     items: list,
     seq: Math.max(typeof seq === 'number' && Number.isFinite(seq) ? seq : 0, top),
-    round: { handled: r.handled === true, closedAsking: r.closedAsking === true },
+    round: { handled: r.handled === true, closedAsking: r.closedAsking === true, paused: r.paused === true },
+    migrated: migrated === true,
   }
 }
 
@@ -106,6 +114,28 @@ export function fresh(d: QueueData): QueueItem[] {
 }
 
 export const unhandled = (i: QueueItem): number => Math.max(0, i.replies.length - (i.seen ?? 0))
+// replies the model has already been given (a model request clears all the unsent marks at once, so these are the earlier ones)
+export const deliveredReplies = (i: QueueItem): number => i.replies.filter(r => r.unsent !== true).length
+export const deliveredUnhandled = (i: QueueItem): number => Math.max(0, deliveredReplies(i) - (i.seen ?? 0))
+
+// A model request of the main loop is about to be sent: whatever arrived before it is now in front of the model
+export function markDelivered(d: QueueData): boolean {
+  let changed = false
+  for (const i of d.items) {
+    if (i.unsent === true) {
+      delete i.unsent
+      changed = true
+    }
+    for (const r of i.replies) {
+      if (r.unsent === true) {
+        delete r.unsent
+        changed = true
+      }
+    }
+  }
+
+  return changed
+}
 
 function create(d: QueueData, now: number, fields: Omit<QueueItem, 'id' | 'state' | 'replies' | 'createdAt'>): QueueItem {
   d.seq = Math.max(d.seq, ...d.items.map(i => num(i.id))) + 1
@@ -130,12 +160,16 @@ export function enqueueReport(
     else delete old.report
     if (r.outcome !== undefined) old.outcome = r.outcome
     else delete old.outcome
+    // the old points, question and options described the old result
     delete old.points
+    delete old.question
+    delete old.options
+    old.unsent = true
     if (r.runKey !== undefined) old.runKey = r.runKey
 
     return { item: old, updated: true }
   }
-  const fields: Omit<QueueItem, 'id' | 'state' | 'replies' | 'createdAt'> = { source: 'agent', title: r.title, agentId: r.agentId }
+  const fields: Omit<QueueItem, 'id' | 'state' | 'replies' | 'createdAt'> = { source: 'agent', title: r.title, agentId: r.agentId, unsent: true }
   if (r.runKey !== undefined) fields.runKey = r.runKey
   if (r.topic !== undefined) fields.topic = r.topic
   if (report !== '') fields.report = report
@@ -144,45 +178,76 @@ export function enqueueReport(
   return { item: create(d, now, fields), updated: false }
 }
 
-// set_topics asks[]: each becomes a new item; the same topic and question text is never queued twice (also after it was closed)
+// set_topics asks[]: each becomes a new item. The same topic and ask text is never queued twice, also after it was closed or
+// reworded (the key is the original ask text); a repeat that matches a closed item is reported back in `skipped`.
 export function enqueueAsks(
   d: QueueData,
   now: number,
   topic: { id: string; title: string },
   asks: { question: string; options: AskOption[] }[],
-): QueueItem[] {
+): { made: QueueItem[]; skipped: QueueItem[] } {
   const made: QueueItem[] = []
+  const skipped: QueueItem[] = []
   for (const a of asks) {
-    if (d.items.some(i => i.topic === topic.id && i.question === a.question)) continue
+    const same = d.items.find(i => i.topic === topic.id && (i.askText ?? i.question) === a.question)
+    if (same !== undefined) {
+      if (!isOpen(same)) skipped.push(same)
+      continue
+    }
     const fields: Omit<QueueItem, 'id' | 'state' | 'replies' | 'createdAt'> = {
       source: 'claude',
       title: cut(a.question.replace(/\s+/g, ' '), 60),
       topic: topic.id,
       question: a.question,
+      askText: a.question,
     }
     if (a.options.length > 0) fields.options = a.options
     made.push(create(d, now, fields))
   }
 
-  return made
+  return { made, skipped }
 }
 
+// Once: the asks of unfinished topics (an old pane, or a plugin updated in place) become queue items
+export function migrateAsks(d: QueueData, now: number, topics: { id: string; title: string; status: string; asks?: Ask[] }[]): void {
+  if (d.migrated) return
+  d.migrated = true
+  for (const t of topics) {
+    if (t.status === 'done' || t.asks === undefined) continue
+    enqueueAsks(d, now, t, t.asks.map(a => ({ question: askText(a), options: askOptions(a) })))
+  }
+}
+
+// Messages the engine itself writes (agent notices, other sessions, system notes) start like this
+const SYSTEM_SHAPES = ['<task-notification>', '<agent-message', 'Another Claude session sent a message', '[SYSTEM NOTIFICATION']
+
 // Whether a submitted prompt is the person's own typing: the terminal, the Remote Control bridge, an SDK host's turn, or a
-// plugin that submitted it as the person's words. Notifications, scheduled firings, other sessions' messages and every
-// other plugin's prompt are not. An input with no origin (the test kit passes none) counts only if it says asUser.
-export function isUserPrompt(e: { origin?: { kind: string; asUser?: boolean }; isMeta?: boolean; command?: unknown; asUser?: unknown }): boolean {
+// plugin that submitted it as the person's words. `unclassified` (the engine could not attest the source, e.g. a same-user
+// socket) counts too unless the text has one of the known system shapes. Notifications, scheduled firings, other sessions'
+// messages and every other plugin's prompt are not. An input with no origin (the test kit passes none) counts only if it says asUser.
+export function isUserPrompt(e: {
+  origin?: { kind: string; asUser?: boolean }
+  isMeta?: boolean
+  command?: unknown
+  asUser?: unknown
+  text?: string
+}): boolean {
   if (e.isMeta === true || e.command !== undefined) return false
   const o = e.origin
   if (o === undefined) return e.asUser === true
+  if (o.kind === 'unclassified') {
+    const head = (e.text ?? '').trimStart()
+    return !SYSTEM_SHAPES.some(x => head.startsWith(x))
+  }
   return o.kind === 'composer' || o.kind === 'bridge' || o.kind === 'sdk' || (o.kind === 'plugin' && o.asUser === true)
 }
 
-// The user's words while an item is open with them: truncated, and the oldest go past the limit
+// The user's words while an item is open with them: truncated, the oldest go past the limit. Unsent until a model request follows.
 export function recordReply(d: QueueData, replyText: string, now: number): boolean {
   const it = asking(d)
   const body = replyText.trim()
   if (it === undefined || body === '') return false
-  it.replies.push({ text: cut(body, REPLY_MAX), at: now })
+  it.replies.push({ text: cut(body, REPLY_MAX), at: now, unsent: true })
   while (it.replies.length > REPLIES_MAX) {
     it.replies.shift()
     it.seen = Math.max(0, (it.seen ?? 0) - 1)
@@ -229,7 +294,7 @@ function find(d: QueueData, id: string): QueueItem {
 
 function finish(d: QueueData, it: QueueItem, state: 'done' | 'dropped', why: string, now: number): void {
   if (!isOpen(it)) throw new Error(`${it.id} is already ${it.state}.`)
-  if (it.state === 'asking') d.round = { handled: true, closedAsking: true }
+  if (it.state === 'asking') d.round = { ...d.round, handled: true, closedAsking: true }
   it.state = state
   it.closedAt = now
   it.seen = it.replies.length
@@ -247,7 +312,8 @@ export function applyOps(d: QueueData, input: Record<string, unknown>, now: numb
     const it = find(d, text(o.id))
     if (it.state !== 'asking') throw new Error(`keep: ${it.id} is not open with the user (it is ${it.state}).`)
     if (text(o.reason) === '') throw new Error(`keep: say why ${it.id} stays open (reason).`)
-    it.seen = it.replies.length
+    // only what the model has been given counts as dealt with; a reply that arrived after stays unhandled
+    it.seen = deliveredReplies(it)
     d.round.handled = true
     out.push(`Kept ${it.id} open: ${text(o.reason)}`)
   }
@@ -262,6 +328,10 @@ export function applyOps(d: QueueData, input: Record<string, unknown>, now: numb
     if (text(o.reason) === '') throw new Error(`drop: ${it.id} needs the reason it needs no review.`)
     finish(d, it, 'dropped', text(o.reason), now)
     out.push(`Dropped ${it.id}: ${text(o.reason)}`)
+  }
+  if (typeof input.pause === 'string' && input.pause.trim() !== '') {
+    d.round.paused = true
+    out.push(`Paused: ${input.pause.trim()}. The rest of the queue waits until you ask the next item.`)
   }
   for (const o of asObjects(input.add)) {
     const title = text(o.title)
@@ -304,7 +374,7 @@ export function applyOps(d: QueueData, input: Record<string, unknown>, now: numb
       if (o.urgent === true) it.urgent = true
       else delete it.urgent
     }
-    out.push(`Updated ${it.id}`)
+    out.push(`Updated ${it.id}${it.report !== undefined ? `\nThe agent's result, for the points: ${cut(it.report.replace(/\s+/g, ' '), 1500)}` : ''}`)
   }
   const askIds = [...(Array.isArray(input.ask) ? input.ask : input.ask === undefined ? [] : [input.ask])].map(x =>
     typeof x === 'string' ? x.trim() : text((x as Record<string, unknown> | null)?.id),
@@ -319,31 +389,35 @@ export function applyOps(d: QueueData, input: Record<string, unknown>, now: numb
     }
     it.state = 'asking'
     it.askedAt = now
+    d.round.paused = false
     out.push(`Now asking ${it.id}. Present it to the user in this reply: background, then the result, then ONE question.\n${detail(it)}`)
   }
 
   return out
 }
 
-// What blocks Claude from ending a reply. Empty = nothing to enforce.
+// What the model still owes the queue, written into the saved record for an external Stop hook to read. Only what has
+// been delivered counts: an agent result or a reply that arrived after the last model request is not in front of the
+// model yet (it will be at the next request), so nothing is demanded for it. Empty = nothing owed.
 export function stopReasons(d: QueueData): string[] {
   const reasons: string[] = []
   const a = asking(d)
-  const bare = d.items.filter(i => i.state === 'new' && i.source === 'agent' && (i.points ?? []).length === 0)
+  const bare = d.items.filter(i => i.state === 'new' && i.source === 'agent' && i.unsent !== true && (i.points ?? []).length === 0)
   if (bare.length > 0) {
     reasons.push(
-      `${bare.map(i => i.id).join(', ')}: agent result(s) queued with no points yet. Call review_queue update with points (2-5 short result lines) and, if the user must decide something, question + options; or drop (with a reason) what the user need not see.`,
+      `${bare.map(i => `${i.id} (${cut((i.report ?? '').replace(/\s+/g, ' '), 400) || 'no text'})`).join('; ')}: agent result(s) queued with no points yet. Call review_queue update with points (2-5 short result lines) and, if the user must decide something, question + options; or drop (with a reason) what the user need not see.`,
     )
   }
-  if (a !== undefined && unhandled(a) > 0 && !d.round.handled) {
+  if (a !== undefined && deliveredUnhandled(a) > 0) {
+    const last = a.replies.filter(r => r.unsent !== true).slice(-1)[0]
     reasons.push(
-      `${a.id} is open with the user and they replied after it was asked, but this reply did not deal with it. Call review_queue close (id + the decision) if they answered it, drop (id + reason) if it is no longer needed, or keep (id + reason) if their message was not an answer and it is still waiting.`,
+      `${a.id} is open with the user and they replied ("${cut(last?.text ?? '', 300)}") but nothing dealt with it. Call review_queue close (id + the decision) if they answered it, drop (id + reason) if it is no longer needed, or keep (id + reason) if their message was not an answer and it is still waiting.`,
     )
   }
   const next = fresh(d)[0]
-  if (d.round.closedAsking && a === undefined && next !== undefined) {
+  if (d.round.closedAsking && !d.round.paused && a === undefined && next !== undefined) {
     reasons.push(
-      `You closed the item that was open and ${next.id} is next of ${fresh(d).length} not yet reviewed. Call review_queue ask ${next.id} (or drop it with a reason if it needs no review) and go through it with the user in this same reply: background, result, ONE question.`,
+      `You closed the item that was open and ${next.id} is next of ${fresh(d).length} not yet reviewed. Call review_queue ask ${next.id} (or drop it with a reason if it needs no review) and go through it with the user in this same reply: background, result, ONE question. If the user asked to stop or moved to another subject, say so and call review_queue pause with the reason instead.`,
     )
   }
 

@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { AgentRun, LocalChange, QueueItem, SessionLink, Topic } from '../types'
 
-import { isOpen, toQueueData } from './queue'
+import { isOpen, migrateAsks, toQueueData } from './queue'
 
 // Pane persistence. The pane lives in `$.state` (in memory, gone when the process restarts); every change is also
 // written to `$.store` under `session:<id>`, and put back into empty atoms when the plugin starts again.
@@ -23,6 +23,8 @@ export type PaneData = {
   agents: AgentRun[]
   queue: QueueItem[]
   queueSeq: number
+  // What the model still owes the review queue, recomputed at every save (empty when nothing is owed); an external Stop hook reads it
+  stopReasons: string[]
   closedMerges: string[]
   updatedAt: string
 }
@@ -50,6 +52,7 @@ export const emptyData = (): PaneData => ({
   agents: [],
   queue: [],
   queueSeq: 0,
+  stopReasons: [],
   closedMerges: [],
   updatedAt: '',
 })
@@ -111,7 +114,10 @@ export function toRecord(raw: unknown): PaneRecord | undefined {
   const o = raw as Record<string, unknown>
   if (o.v !== 1 || typeof o.savedAt !== 'number' || !o.data || typeof o.data !== 'object') return undefined
   const d = o.data as Record<string, unknown>
-  const q = toQueueData(d.queue, d.queueSeq, undefined)
+  const topics = arr<Topic>(d.topics)
+  const q = toQueueData(d.queue, d.queueSeq, undefined, Array.isArray(d.queue))
+  // a record from before the queue existed: the asks of its unfinished topics move into the queue (once: the next save has a queue)
+  if (!Array.isArray(d.queue)) migrateAsks(q, Date.now(), topics)
   const rec: PaneRecord = {
     v: 1,
     repo: text(o.repo),
@@ -119,7 +125,7 @@ export function toRecord(raw: unknown): PaneRecord | undefined {
     sessionName: text(o.sessionName),
     savedAt: o.savedAt,
     data: {
-      topics: arr<Topic>(d.topics),
+      topics,
       now: text(d.now),
       summary: text(d.summary),
       testing: arr<SessionLink>(d.testing),
@@ -129,6 +135,7 @@ export function toRecord(raw: unknown): PaneRecord | undefined {
       agents: arr<AgentRun>(d.agents),
       queue: q.items,
       queueSeq: q.seq,
+      stopReasons: arr<string>(d.stopReasons),
       closedMerges: arr<string>(d.closedMerges),
       updatedAt: text(d.updatedAt),
     },
