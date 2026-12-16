@@ -20,7 +20,28 @@ import type { PaneData } from './persist'
 
 import { applyMergeStates, askOptions, askText, checkPrs, fillMode, isPrUrl, optionReply } from './merges'
 
-import type { AgentRun, AgentRunStatus, Ask, LocalChange, SessionLink, Topic, TopicStatus } from '../types'
+import {
+  applyOps,
+  emptyRound,
+  markDelivered,
+  migrateAsks,
+  asking as askingItem,
+  enqueueAsks,
+  enqueueReport,
+  fresh as freshItems,
+  isOpen,
+  isUserPrompt,
+  prune as pruneQueue,
+  queueLines,
+  recordReply,
+  statusLine,
+  stopReasons,
+  toQueueData,
+  unhandled,
+} from './queue'
+import type { QueueData } from './queue'
+
+import type { AgentRun, AgentRunStatus, Ask, LocalChange, QueueItem, QueueState, SessionLink, Topic, TopicStatus } from '../types'
 
 const PANE = 'task-tracker'
 const TOPICS_TOOL: string = 'mcp__task-tracker__set_topics'
@@ -29,12 +50,16 @@ const SESSION_TOOL: string = 'mcp__task-tracker__set_session'
 const PARK_TOOL: string = 'mcp__task-tracker__park_prompt'
 const LIST_PARKED_TOOL: string = 'mcp__task-tracker__list_parked'
 const UPDATE_PARKED_TOOL: string = 'mcp__task-tracker__update_parked'
+const QUEUE_TOOL: string = 'mcp__task-tracker__review_queue'
 
 const topics = atom({ plugin: 'task-tracker', key: 'topics' } as const, [])
 const now = atom({ plugin: 'task-tracker', key: 'now' } as const, '')
 const updatedAt = atom({ plugin: 'task-tracker', key: 'updatedAt' } as const, '')
 const expanded = atom({ plugin: 'task-tracker', key: 'expanded' } as const, [])
 const agents = atom({ plugin: 'task-tracker', key: 'agents' } as const, [])
+// Review queue: the items, the id counter (ids are never reused), this round's flags, and whether the asks of an older pane were moved in
+// One atom for all of it, so a change is computed from the current value in one `update` and nothing overwrites another change
+const queue = atom({ plugin: 'task-tracker', key: 'queue' } as const, { items: [], seq: 0, round: { handled: false, closedAsking: false, paused: false }, migrated: false })
 const summary = atom({ plugin: 'task-tracker', key: 'summary' } as const, '')
 const testing = atom({ plugin: 'task-tracker', key: 'testing' } as const, [])
 const created = atom({ plugin: 'task-tracker', key: 'created' } as const, [])
@@ -56,7 +81,7 @@ const restoredNote = atom({ plugin: 'task-tracker', key: 'restoredNote' } as con
 const saveWarning = atom({ plugin: 'task-tracker', key: 'saveWarning' } as const, false)
 const restoreOffer = atom({ plugin: 'task-tracker', key: 'restoreOffer' } as const, [])
 
-const FOLDED_BY_DEFAULT = ['changes']
+const FOLDED_BY_DEFAULT = ['changes', 'qdone']
 
 const AGENT_KEEP = 20
 
@@ -263,6 +288,7 @@ function boardText(
   list: Topic[],
   runs: AgentRun[],
   session: { summary: string; testing: SessionLink[]; created: SessionLink[]; merges: SessionLink[]; changes: LocalChange[] },
+  queueItems: QueueItem[],
 ): string {
   const lines = [
     `[${title} pane (task-tracker)] This is the record of this session's topics; the pane survives compaction. In the summary, keep every topic below in full: status, what was decided, outputs and what is left. Before continuing, align with it, and update it with set_topics / set_session when things change.`,
@@ -281,6 +307,7 @@ function boardText(
       lines.push(`  agent "${run.description}": ${(run.summary ?? []).join('; ')}`)
     }
   }
+  lines.push(...queueLines(queueItems))
   if (session.summary !== '') lines.push(`Session summary: ${session.summary}`)
   for (const t of session.testing) lines.push(`Testing: ${t.label} ${t.url}${t.note ? ` (${t.note})` : ''}`)
   for (const c of session.created) lines.push(`Created${c.kind ? ` ${c.kind}` : ''}: ${c.label} ${c.url}${c.parent ? ` (under ${c.parent})` : ''}`)
@@ -307,7 +334,18 @@ const LABELS = {
     restored: (t: string) => `Restored after a restart (saved ${t})`,
     restoreOffer: (t: string, n: number) => `Restore the last pane of this folder (saved ${t}, ${n} topic(s))`,
     saveFailed: '⚠ The pane could not be saved (plugin store full); it will be lost on restart',
-    needsYou: 'Needs you',
+    queueNow: 'Reviewing now',
+    queueNew: 'Not yet reviewed with you',
+    queueDone: 'Reviewed',
+    queueState: (s: QueueState) => ({ new: 'not reviewed', asking: 'reviewing', done: 'reviewed', dropped: 'not needed' })[s],
+    queueWaiting: 'waiting for your reply',
+    queueReplied: (t: string, at: string) => `you replied "${t}" ${at}, to be confirmed`,
+    queueGo: (id: string) => `Review ${id}`,
+    queueUrgent: 'urgent',
+    queueFailed: 'agent failed',
+    queueStopped: 'agent stopped',
+    queueDecided: 'decided',
+    queueSkipped: 'not needed',
     topics: 'Topics',
     summary: 'Summary',
     testing: 'Testing',
@@ -335,7 +373,7 @@ const LABELS = {
     outputs: 'Outputs',
     pending: 'Pending',
     asks: 'Asks',
-    hint: 'Click ▸ to expand a topic · click a question under "Needs you" to jump to its topic',
+    hint: 'Click ▸ to expand a topic or a queue item · "Review R3" puts the request in the prompt box',
     parked: 'Parked prompts',
     parkedCount: (n: number) => `${n} parked`,
     parkedFill: 'fill',
@@ -376,7 +414,18 @@ const LABELS = {
     restored: (t: string) => `已在重启后恢复（保存于 ${t}）`,
     restoreOffer: (t: string, n: number) => `恢复此目录上次的面板（保存于 ${t}，${n} 个话题）`,
     saveFailed: '⚠ 面板无法保存（插件存储已满），重启后会丢失',
-    needsYou: '等你',
+    queueNow: '正在过',
+    queueNew: '未和你过',
+    queueDone: '已过',
+    queueState: (s: QueueState) => ({ new: '未过', asking: '正在过', done: '已过', dropped: '不用过' })[s],
+    queueWaiting: '等你回',
+    queueReplied: (t: string, at: string) => `你回过「${t}」${at} 待确认`,
+    queueGo: (id: string) => `过 ${id}`,
+    queueUrgent: '急',
+    queueFailed: 'agent 失败',
+    queueStopped: 'agent 已停止',
+    queueDecided: '决定',
+    queueSkipped: '不用过',
     topics: '话题',
     summary: '总结',
     testing: '测试中',
@@ -404,7 +453,7 @@ const LABELS = {
     outputs: '产出',
     pending: '还差',
     asks: '问你',
-    hint: '点 ▸ 展开话题 · 点「等你」里的问题跳到那个话题',
+    hint: '点 ▸ 展开话题或队列项 · 点「过 R3」把请求填进输入框',
     parked: '待问',
     parkedCount: (n: number) => `${n} 条待问`,
     parkedFill: '填入',
@@ -445,7 +494,18 @@ const LABELS = {
     restored: (t: string) => `已在重新啟動後還原（儲存於 ${t}）`,
     restoreOffer: (t: string, n: number) => `還原此資料夾上次的面板（儲存於 ${t}，${n} 個話題）`,
     saveFailed: '⚠ 面板無法儲存（外掛儲存空間已滿），重新啟動後會遺失',
-    needsYou: '等你',
+    queueNow: '正在過',
+    queueNew: '未和你過',
+    queueDone: '已過',
+    queueState: (s: QueueState) => ({ new: '未過', asking: '正在過', done: '已過', dropped: '不用過' })[s],
+    queueWaiting: '等你回',
+    queueReplied: (t: string, at: string) => `你回過「${t}」${at} 待確認`,
+    queueGo: (id: string) => `過 ${id}`,
+    queueUrgent: '急',
+    queueFailed: 'agent 失敗',
+    queueStopped: 'agent 已停止',
+    queueDecided: '決定',
+    queueSkipped: '不用過',
     topics: '話題',
     summary: '總結',
     testing: '測試中',
@@ -473,7 +533,7 @@ const LABELS = {
     outputs: '產出',
     pending: '還差',
     asks: '問你',
-    hint: '點 ▸ 展開話題 · 點「等你」裡的問題跳到該話題',
+    hint: '點 ▸ 展開話題或佇列項 · 點「過 R3」把請求填進輸入框',
     parked: '待問',
     parkedCount: (n: number) => `${n} 條待問`,
     parkedFill: '填入',
@@ -522,7 +582,53 @@ const saving: { dirty: boolean; running?: Promise<void> } = { dirty: false }
 let restoring: Promise<void> | undefined
 let clearedHere = false
 
+// Whatever the atom holds becomes a fresh QueueData (a missing or odd value, an old pane or a test seed, is an empty queue;
+// a bare array is the items). Every call builds new objects, so changing the result never touches the atom's own value.
+function toData(v: unknown): QueueData {
+  const o = (v && typeof v === 'object' && !Array.isArray(v) ? v : {}) as Record<string, unknown>
+  return toQueueData(Array.isArray(v) ? v : o.items, o.seq, o.round, o.migrated)
+}
+
+const readQueue = async ($: EngineInterface): Promise<QueueData> => toData(await read($, queue))
+
+// Every change to the queue is one `update`: the change is computed from the value the callback is given, which the
+// engine hands over again if another change got in first. The callback can therefore run more than once, so `fn` must
+// only change the QueueData it is given and return its result; the last run's result is returned. A throw writes nothing.
+async function withQueue<T>($: EngineInterface, fn: (d: QueueData) => T): Promise<T> {
+  let out: T | undefined
+  await update($, queue, cur => {
+    const d = toData(cur)
+    out = fn(d)
+    pruneQueue(d)
+    return d
+  })
+  await requestSave($)
+
+  return out as T
+}
+
+// What the model still owes the queue; empty when enforceQueue is off
+let stopReasonsOn = true
+
+// Once per start: the asks of unfinished topics of a pane older than the queue (or of a plugin updated in place) move into it
+async function migrateLive($: EngineInterface): Promise<void> {
+  if (toData(await read($, queue)).migrated) return
+  const list = await read($, topics)
+  let added = 0
+  await update($, queue, cur => {
+    const d = toData(cur)
+    const before = d.items.length
+    migrateAsks(d, Date.now(), list)
+    added = d.items.length - before
+    return d
+  })
+  // nothing moved in: nothing to save (a save of a pane that is empty because it could not be read would delete the record)
+  if (added > 0) await requestSave($)
+}
+
 async function snapshot($: EngineInterface): Promise<PaneData> {
+  const q = await readQueue($)
+
   return {
     topics: await read($, topics),
     now: await read($, now),
@@ -532,6 +638,9 @@ async function snapshot($: EngineInterface): Promise<PaneData> {
     merges: await read($, merges),
     changes: await read($, changes),
     agents: await read($, agents),
+    queue: q.items,
+    queueSeq: q.seq,
+    stopReasons: stopReasonsOn ? stopReasons(q) : [],
     closedMerges: await read($, closedMerges),
     updatedAt: await read($, updatedAt),
   }
@@ -546,11 +655,16 @@ async function applyData($: EngineInterface, d: PaneData): Promise<void> {
   await update($, merges, () => d.merges)
   await update($, changes, () => d.changes)
   await update($, agents, () => d.agents)
+  await update($, queue, () => ({ items: d.queue, seq: d.queueSeq, round: emptyRound(), migrated: true }))
   await update($, closedMerges, () => d.closedMerges)
   await update($, updatedAt, () => d.updatedAt)
 }
 
+// The saved pane could not be read at start: until a later attempt reads it, nothing is written over it or deleted
+let restoreFailed = false
+
 async function writeNow($: EngineInterface): Promise<void> {
+  if (restoreFailed) return
   const at = await whereAmI($)
   if (at.sessionId === '' || at.sessionId === at.sessionName) return
   const data = await snapshot($)
@@ -596,18 +710,37 @@ function requestSave($: EngineInterface): Promise<void> {
 // (a hot reload) are never overwritten. No record under this session's id: offer the newest record of the same repo
 // and working directory (see pickFallback) as a button, never silently.
 function ensureRestored($: EngineInterface, cfg: Persist): Promise<void> {
+  // A failed attempt (no session id yet, the store unreadable, a write refused while drawing) is not remembered: the next
+  // call tries again, and old asks are migrated only after a restore that worked
   restoring ??= (async () => {
+    const ok = await restoreStored($, cfg)
+    restoreFailed = !ok
+    if (ok) {
+      try {
+        await migrateLive($)
+      } catch {
+        restoring = undefined
+      }
+    } else restoring = undefined
+  })()
+
+  return restoring
+}
+
+// true when the pane is as it should be (restored, nothing to restore, or already holding data); false to try again later
+async function restoreStored($: EngineInterface, cfg: Persist): Promise<boolean> {
+  {
     try {
       const at = await whereAmI($)
-      if (at.sessionId === '' || at.sessionId === at.sessionName) return
-      if (!isEmptyData(await snapshot($))) return
+      if (at.sessionId === '' || at.sessionId === at.sessionName) return false
+      if (!isEmptyData(await snapshot($))) return true
       const exact = toRecord(await $.store.get(RECORD_PREFIX + at.sessionId))
       if (exact !== undefined && !isEmptyData(exact.data)) {
         await applyData($, exact.data)
         await update($, restoredNote, () => parkedStamp(exact.savedAt))
-        return
+        return true
       }
-      if (clearedHere) return
+      if (clearedHere) return true
       const cwd = await $.session.cwd().catch(() => '')
       const pick = pickFallback(await loadRecords($), {
         repo: at.repo,
@@ -621,12 +754,12 @@ function ensureRestored($: EngineInterface, cfg: Persist): Promise<void> {
           { id: pick.id, savedAt: pick.rec.savedAt, topics: pick.rec.data.topics.length },
         ])
       }
+      return true
     } catch {
-      // display only: the pane works without a restore
+      // the pane works without a restore, and the saved one is left alone until a later attempt reads it
+      return false
     }
-  })()
-
-  return restoring
+  }
 }
 
 async function acceptOffer($: EngineInterface, id: string): Promise<void> {
@@ -694,6 +827,7 @@ export const register: Register = (on, options) => {
   const asksOnTop = options.asksOnTop !== false
   const showSummary = options.showSummary !== false
   const showParked = options.showParked !== false
+  stopReasonsOn = options.enforceQueue !== false && options.enforceQueue !== 'false'
   const rawMinutes = typeof options.mergeCheckMinutes === 'string' ? Number(options.mergeCheckMinutes) : options.mergeCheckMinutes
   const mergeMinutes = typeof rawMinutes === 'number' && Number.isFinite(rawMinutes) && rawMinutes >= 0 ? rawMinutes : 5
   const language = typeof options.language === 'string' ? options.language.trim() : ''
@@ -733,13 +867,14 @@ export const register: Register = (on, options) => {
         'todo | done), line (one short line: where it stands now), background (one or two sentences: what it is about), ' +
         'decided[] (decisions made, with who chose), outputs[] (what was produced: issue / PR / comment / file / page, ' +
         'with the full URL so it is clickable), pending[] (what is still left), asks[] (questions the user must answer; ' +
-        'they are collected at the top of the pane; each is a plain string, or {question, options: [{label, reply?}]} to show answer buttons: ' +
+        'each also enters the review queue (see review_queue) as an item not yet reviewed, once per topic and question text, ' +
+        'so replacing or clearing asks[] later does not remove it; each is a plain string, or {question, options: [{label, reply?}]} to show answer buttons: ' +
         'give 2-4 options, put the recommended one first with "(recommended)" in its label, and reply = the exact answer text the user would type ' +
         '(defaults to label); clicking an option only fills the prompt box, it never sends). One open question = one card: when a topic spawns several things the ' +
         'user must decide, give each its own card whose background says what it is and why it needs deciding (with links), ' +
         'and whose asks[] holds the full question with options and your recommendation; keep a separate overview card for ' +
-        'the whole topic instead of piling short asks onto it. When the question changes (a new draft, a new option), ' +
-        'update that card\'s asks[] so no stale question stays on top. ' +
+        'the whole topic instead of piling short asks onto it. When a question changes (a new draft, a new option), ' +
+        'change its queue item with review_queue (update) rather than sending asks[] again; the result lists the topic\'s unfinished queue items. ' +
         'now: the id of the topic being worked on (new agents are filed under it). ' +
         'Plan steps with codes (P0, A1, B2...): wherever a code appears write "code name" (e.g. "A2 board and write scope moved to config"), ' +
         'never the bare code. A plan-type topic (a multi-step project) gets one overview card whose pending[] / outputs[] ' +
@@ -802,7 +937,7 @@ export const register: Register = (on, options) => {
       description:
         'After a subagent you launched finishes and you have read its report, record what it DELIVERED as 2-5 short ' +
         `result points (in ${writeIn}): the files / issues / pages it produced (full URLs) and the key findings — ` +
-        `results only, not its steps. Shown under its topic card in the "${TITLE}" pane. ` +
+        `results only, not its steps. Shown under its topic card in the "${TITLE}" pane, and also set as the points of that agent's review-queue item (see review_queue). ` +
         'agent: the description you gave the Agent tool (a substring is enough). topic: the topic id, if it should move.',
       inputSchema: {
         type: 'object',
@@ -885,6 +1020,76 @@ export const register: Register = (on, options) => {
           untest_urls: { type: 'array', items: { type: 'string' }, description: 'URLs to delete from testing only (testing is over)' },
           merged_urls: { type: 'array', items: { type: 'string' }, description: 'URLs to delete from merges only (the user said the PR is merged); created keeps them' },
           remove_labels: { type: 'array', items: { type: 'string' }, description: 'Labels to delete from changes' },
+        },
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'review_queue',
+      description:
+        `The review queue of the "${TITLE}" pane: everything the user still has to go through, one item at a time. ` +
+        'Every subagent result is queued by itself (R1, R2, ... marked not reviewed), every asks[] entry of set_topics too, and you can add your own questions. ' +
+        'Flow: a result arrives and sits in the queue -> you go through ONE item with the user (ask) -> when they have answered, close it and ask the next one in the same reply. ' +
+        'A result that arrives while an item is open only joins the queue: do not interrupt, and do not relay it in the conversation (one line at most), carry on with the open item. ' +
+        `For each queued agent result, update it with points (2-5 short result lines, in ${writeIn}) and, if the user must decide something, the question and options; ` +
+        'or drop it with a reason when the user need not see it (an internal review, a result that merges into another item). ' +
+        'When you go through an item with the user, write: background, then the result, then ONE question; never several items at once. ' +
+        'Actions, all optional, several per call, processed in this order so "close this one, open the next" is one call: ' +
+        'keep {id, reason}: the user\'s message was not an answer to the open item, it stays open; ' +
+        'close {id, decision}: the user decided, their decision in a few words (required); ' +
+        'pause: a reason, when the user asked to stop going through the queue or moved to another subject: say so in the reply, and nothing pushes you to ask the next item until you ask one again; ' +
+        'drop {id, reason}: needs no review, the reason is required; ' +
+        'add {title, topic?, points?, question?, options?, urgent?, ask?}: your own item (ask: true starts it at once); ' +
+        'update {id, title?, topic?, points?, question?, options?, urgent?}; ' +
+        'ask: an id, to start going through that item (only one is open at a time: close, drop or keep the open one first, in the same call is fine). ' +
+        'Nothing is deleted. The result says what is open now, how many are not reviewed and which is next (urgent first, then oldest). ' +
+        'The pane shows the open item on top, the waiting ones below and the reviewed ones folded; the user\'s replies to the open item are recorded for you. ' +
+        'What you still owe the queue (results without points, a reply of the user\'s not dealt with, the next item not asked) is saved with the pane for a Stop hook of the user\'s, setting enforceQueue; ' +
+        'only what has already been given to you counts. If the user asks to stop or changes the subject, tell them and use pause. Only the main conversation uses this tool.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keep: { anyOf: [{ type: 'object', properties: { id: { type: 'string' }, reason: { type: 'string' } }, required: ['id', 'reason'] }, { type: 'array', items: { type: 'object' } }] },
+          close: { anyOf: [{ type: 'object', properties: { id: { type: 'string' }, decision: { type: 'string' } }, required: ['id', 'decision'] }, { type: 'array', items: { type: 'object' } }] },
+          drop: { anyOf: [{ type: 'object', properties: { id: { type: 'string' }, reason: { type: 'string' } }, required: ['id', 'reason'] }, { type: 'array', items: { type: 'object' } }] },
+          add: {
+            anyOf: [
+              {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  topic: { type: 'string' },
+                  points: { type: 'array', items: { type: 'string' } },
+                  question: { type: 'string' },
+                  options: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, reply: { type: 'string' } }, required: ['label'] } },
+                  urgent: { type: 'boolean' },
+                  ask: { type: 'boolean' },
+                },
+                required: ['title'],
+              },
+              { type: 'array', items: { type: 'object' } },
+            ],
+          },
+          update: {
+            anyOf: [
+              {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  title: { type: 'string' },
+                  topic: { type: 'string' },
+                  points: { type: 'array', items: { type: 'string' } },
+                  question: { type: 'string' },
+                  options: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, reply: { type: 'string' } }, required: ['label'] } },
+                  urgent: { type: 'boolean' },
+                },
+                required: ['id'],
+              },
+              { type: 'array', items: { type: 'object' } },
+            ],
+          },
+          ask: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Id of the item to start going through' },
+          pause: { type: 'string', description: 'Why the rest of the queue waits (the user asked to stop or moved on)' },
         },
       },
       isDeferred: false,
@@ -1013,11 +1218,13 @@ export const register: Register = (on, options) => {
         merges: await read($, merges),
         changes: await read($, changes),
       }
+      const items = (await readQueue($)).items
       const hasSession =
         session.summary !== '' ||
-        session.testing.length + session.created.length + session.merges.length + session.changes.length > 0
+        session.testing.length + session.created.length + session.merges.length + session.changes.length > 0 ||
+        items.some(isOpen)
       if (list.length === 0 && !hasSession) return next(e)
-      const text = boardText(TITLE, list, await read($, agents), session)
+      const text = boardText(TITLE, list, await read($, agents), session, items)
       return next({ ...e, instructions: [e.instructions, text].filter(Boolean).join('\n\n') })
     } catch {
       return next(e)
@@ -1035,6 +1242,7 @@ export const register: Register = (on, options) => {
         await update($, restoreOffer, () => [])
         await update($, topics, () => [])
         await update($, agents, () => [])
+        await update($, queue, () => ({ items: [], seq: 0, round: emptyRound(), migrated: true }))
         await update($, expanded, () => [])
         await update($, flipped, () => [])
         await update($, copied, () => '')
@@ -1070,8 +1278,24 @@ export const register: Register = (on, options) => {
         tools: 0,
       }
       if (topic !== '') run.topic = topic
-      if (result.agentId !== undefined) run.agentId = result.agentId
-      await update($, agents, list => [...list, run].slice(-AGENT_KEEP))
+      // A resumed agent (SendMessage) is the same run coming back: it is running again, so its tool calls and its next
+      // answer are recorded (turn.complete and tool.call only update runs that are running)
+      const again = e.resume?.agentId
+      const agentId = again ?? result.agentId
+      if (agentId !== undefined) run.agentId = agentId
+      await update($, agents, list => {
+        const at = again !== undefined ? list.findIndex(one => one.agentId === again) : -1
+        if (at < 0) return [...list, run].slice(-AGENT_KEEP)
+        return list.map((one, i) => {
+          if (i !== at) return one
+          // the first run's end, report and result points are not the current ones
+          const { endedAt: _ended, report: _report, summary: _summary, ...rest } = one
+          void _ended
+          void _report
+          void _summary
+          return { ...rest, status: 'running' as const, startedAt: Date.now() }
+        })
+      })
       void $.ui.open({ id: PANE, title: TITLE })
       void requestSave($)
     } catch {
@@ -1122,21 +1346,139 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // A subagent's result goes into the review queue by itself and the model is told so, in the same text it reads. The
+  // report is never consumed or rewritten otherwise: whatever `next` returned (review, warning) is kept.
+  on('agent.report', async ($, e, next) => {
+    const result = await next(e)
+    if (e.parentAgentId !== undefined || result.consumed !== undefined) return result
+    try {
+      await ensureRestored($, cfg)
+      const run = (await read($, agents)).find(one => one.agentId === e.agentId)
+      const outcome = e.status === 'completed' ? undefined : e.status
+      // the report is the run's final answer (agent.report comes before turn.complete, so a resumed run is closed here too)
+      await update($, agents, list =>
+        list.map(one =>
+          one.agentId === e.agentId
+            ? {
+                ...one,
+                report: e.text,
+                endedAt: Date.now(),
+                status: (e.status === 'completed' ? 'done' : e.status === 'stopped' ? 'aborted' : 'error') as AgentRunStatus,
+              }
+            : one,
+        ),
+      ).catch(() => undefined)
+      const done = await withQueue($, d => {
+        const fields: Parameters<typeof enqueueReport>[2] = {
+          agentId: e.agentId,
+          title: run?.description || e.subagentType,
+          text: e.text,
+        }
+        if (run !== undefined) fields.runKey = run.key
+        if (run?.topic !== undefined) fields.topic = run.topic
+        if (outcome !== undefined) fields.outcome = outcome
+        const made = enqueueReport(d, Date.now(), fields)
+        const open = askingItem(d)
+
+        return { id: made.item.id, updated: made.updated, open: open === undefined ? undefined : open.id === made.item.id ? undefined : `${open.id} "${open.title}"` }
+      })
+      void $.ui.open({ id: PANE, title: TITLE })
+      const note = [
+        `[${TITLE}] This ${outcome !== undefined ? `${outcome} agent result` : 'result'} is ${done.updated ? 'queued again as' : 'queued as'} ${done.id} in the review queue (not yet reviewed with the user).`,
+        'Call review_queue to give it points (2-5 short result lines) and, if the user must decide something, the question and options; if the user need not see it (an internal review, or it merges into another item), call review_queue drop with a reason.',
+        done.open !== undefined
+          ? `${done.open} is open with the user right now: do not relay this result in the conversation (one line at most) and carry on with that item.`
+          : `Nothing is open with the user: after the points, ask ${done.id} (review_queue ask) and go through it now, one item at a time.`,
+      ].join(' ')
+
+      return { ...result, text: `${result.text}\n\n${note}` }
+    } catch {
+      return result
+    }
+  })
+
+  // The user's own words while an item is open with them are kept on that item. The text passes through untouched.
+  on('prompt.submit', async ($, e, next) => {
+    try {
+      const user = isUserPrompt(e)
+      if (user) {
+        await ensureRestored($, cfg)
+        const d = await readQueue($)
+        if (d.items.some(isOpen) || d.round.handled || d.round.closedAsking || d.round.paused) {
+          await withQueue($, q => {
+            q.round = emptyRound()
+            recordReply(q, e.text, Date.now())
+          })
+          void $.ui.open({ id: PANE, title: TITLE })
+        }
+      }
+    } catch {
+      // display only: a failed record must not block the prompt
+    }
+
+    return next(e)
+  })
+
+  // A model request of the main loop: everything that arrived before it (agent results, the user's replies) is now in
+  // front of the model. Only then does the saved record demand anything for it (see stopReasons). The saved record is
+  // written before the request goes out. turn.step is the one event every model request passes, mid-turn ones included.
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId === undefined) {
+      try {
+        const d = await readQueue($)
+        if (d.items.some(i => i.unsent === true || i.replies.some(r => r.unsent === true))) await withQueue($, q => void markDelivered(q))
+      } catch {
+        // display only: the mark stays and is cleared at the next request
+      }
+    }
+
+    return yield* next(e)
+  })
+
+  on('tool.call', { tool: QUEUE_TOOL }, async ($, e): Promise<ToolCallResult> => {
+    // the queue is the main conversation's; a subagent (also one that was handed a report's note) changes nothing
+    if (e.agentId !== undefined) return { result: 'Nothing changed. The review queue is for the main conversation; a subagent does not use it.' }
+    await ensureRestored($, cfg)
+    try {
+      const out = await withQueue($, d => ({ lines: applyOps(d, e as unknown as Record<string, unknown>, Date.now()), status: statusLine(d) }))
+      void $.ui.open({ id: PANE, title: TITLE })
+
+      return { result: [...out.lines, out.status].join('\n') }
+    } catch (err) {
+      const status = statusLine(await readQueue($))
+
+      return { result: `Nothing changed. ${err instanceof Error ? err.message : String(err)}\n${status}` }
+    }
+  })
+
   on('tool.call', { tool: SUMMARY_TOOL }, async ($, e): Promise<ToolCallResult> => {
     const input = e as unknown as { agent?: unknown; points?: unknown; topic?: unknown }
     const key = typeof input.agent === 'string' ? input.agent.trim() : ''
     const points = (strings(input.points) ?? []).slice(0, 6)
     const topic = typeof input.topic === 'string' ? input.topic.trim() : ''
     let matched = ''
+    let hit: AgentRun | undefined
     await ensureRestored($, cfg)
     await update($, agents, list => {
       const idx = [...list].reverse().findIndex(run => key !== '' && run.description.includes(key))
       if (idx < 0) return list
       const real = list.length - 1 - idx
       matched = list[real]?.description ?? ''
+      hit = list[real]
       return list.map((run, i) => (i === real ? { ...run, summary: points, ...(topic ? { topic } : {}) } : run))
     })
     if (matched === '') return { result: L.noAgent(key) }
+    const found = hit as AgentRun | undefined
+    // the same points go to that agent's unfinished queue item
+    if (found !== undefined && points.length > 0 && e.agentId === undefined) {
+      await withQueue($, d => {
+        const item = [...d.items].reverse().find(i => isOpen(i) && (i.runKey === found.key || (found.agentId !== undefined && i.agentId === found.agentId)))
+        if (item !== undefined) {
+          item.points = points
+          if (topic) item.topic = topic
+        }
+      })
+    }
     await requestSave($)
     void $.ui.open({ id: PANE, title: TITLE })
 
@@ -1206,6 +1548,7 @@ export const register: Register = (on, options) => {
     const clock = new Date()
     const stamp = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`
     let total = 0
+    let merged: Topic[] = []
     await ensureRestored($, cfg)
     await update($, topics, list => {
       const next = merge(
@@ -1214,14 +1557,39 @@ export const register: Register = (on, options) => {
         pairs.map(pair => pair[0]),
       ).filter(one => !remove.includes(one.id))
       total = next.length
+      merged = next
       return next
     })
+    // every ask enters the review queue; asks sent again, replaced or cleared later change nothing there
+    const touched = pairs.map(pair => (pair[1] as Topic).id)
+    // (a subagent's set_topics does not feed the queue)
+    const queued = await withQueue($, d => {
+      const skipped: QueueItem[] = []
+      if (e.agentId === undefined) {
+        for (const pair of pairs) {
+          const given = pair[1] as Topic
+          const topic = merged.find(t => t.id === given.id)
+          if (topic === undefined || topic.status === 'done' || given.asks === undefined) continue
+          const r = enqueueAsks(d, Date.now(), { id: topic.id, title: topic.title }, given.asks.map(a => ({ question: askText(a), options: askOptions(a) })))
+          skipped.push(...r.skipped)
+        }
+      }
+
+      return { left: d.items.filter(i => isOpen(i) && i.topic !== undefined && touched.includes(i.topic)), skipped }
+    })
+    const left = queued.left
     if (typeof input.now === 'string') await update($, now, () => (input.now as string).trim())
     await update($, updatedAt, () => stamp)
     await requestSave($)
     void $.ui.open({ id: PANE, title: TITLE })
 
-    return { result: L.updated(pairs.length, total) }
+    const same =
+      queued.skipped.length > 0
+        ? `\nNot queued again, the same question is already closed: ${queued.skipped.map(i => `${i.id} "${i.title}" (${i.state === 'done' ? `decided: ${i.decision ?? ''}` : `dropped: ${i.reason ?? ''}`})`).join('; ')}. For a new question on the topic, use review_queue add.`
+        : ''
+    const listed = left.length > 0 ? `\nUnfinished review-queue items of these topics (close or drop them with review_queue): ${left.map(i => `${i.id} "${i.title}" (topic ${i.topic}, ${i.state === 'asking' ? 'asking now' : 'not yet reviewed'})`).join('; ')}` : ''
+
+    return { result: L.updated(pairs.length, total) + listed + same }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -1238,6 +1606,7 @@ export const register: Register = (on, options) => {
     const mergeList = await read($, merges)
     const changeList = await read($, changes)
     const closedList = await read($, closedMerges)
+    const qd = await readQueue($)
     const restoredAtText = await read($, restoredNote)
     const saveFailed = await read($, saveWarning)
     const offers = await read($, restoreOffer)
@@ -1288,7 +1657,6 @@ export const register: Register = (on, options) => {
       if (copiedKey === `md:${key}`) return ` ✓ ${L.copiedMd}`
       return copiedKey === `plain:${key}` ? ` ✓ ${L.copiedMark}` : ''
     }
-    const reveal = (id: string) => () => update($, expanded, ids => (ids.includes(id) ? ids : [...ids, id]))
 
     const rich = (text: string, color?: string) => (
       <Text color={color}>
@@ -1330,8 +1698,53 @@ export const register: Register = (on, options) => {
         </Box>
       ) : null
 
+    // ---- Review queue
+    const hhmm = (ms: number) => {
+      const c = new Date(ms)
+      return `${String(c.getHours()).padStart(2, '0')}:${String(c.getMinutes()).padStart(2, '0')}`
+    }
+    const flags = (i: QueueItem) =>
+      `${i.urgent === true ? ` ⚡${L.queueUrgent}` : ''}${i.outcome === 'failed' ? ` [${L.queueFailed}]` : i.outcome === 'stopped' ? ` [${L.queueStopped}]` : ''}`
+    const topicTag = (i: QueueItem) => {
+      const t = i.topic !== undefined ? list.find(x => x.id === i.topic) : undefined
+      return t !== undefined ? `  ← ${t.id}. ${clean(t.title)}` : i.topic !== undefined ? `  ← ${i.topic}` : ''
+    }
+    const queueOptions = (i: QueueItem) =>
+      (i.options ?? []).length > 0 && (
+        <Box flexDirection="row" flexWrap="wrap" marginLeft={2}>
+          {(i.options ?? []).map((opt, j) => (
+            <Button
+              key={`qopt-${i.id}-${j}`}
+              plain
+              label={`[ ${clean(opt.label)} ]${putMark(`qopt-${i.id}-${j}`)} `}
+              onPress={(press: { surface: string }) => putText(`qopt-${i.id}-${j}`, optionReply(opt), 'auto', press)}
+            />
+          ))}
+        </Box>
+      )
+    const queueBody = (i: QueueItem) => (
+      <Box flexDirection="column">
+        {(i.points ?? []).map(point => hang('• ', 'success', point))}
+        {(i.points ?? []).length === 0 && i.report !== undefined && (
+          <Text dimColor wrap="truncate-end">
+            {clean(i.report).replace(/\s+/g, ' ').slice(0, 300)}
+          </Text>
+        )}
+        {i.question !== undefined && hang('? ', 'warning', i.question)}
+        {queueOptions(i)}
+      </Box>
+    )
+    const reviewing = askingItem(qd)
+    const waiting = freshItems(qd)
+    const reviewed = qd.items
+      .filter(i => !isOpen(i))
+      .sort((a, b) => (b.closedAt ?? 0) - (a.closedAt ?? 0))
+    const agentItem = (run: AgentRun) =>
+      [...qd.items].reverse().find(i => i.source === 'agent' && (i.runKey === run.key || (run.agentId !== undefined && i.agentId === run.agentId)))
+
     const agentRow = (run: AgentRun, indent: number) => {
       const id = `agent-${run.key}`
+      const qi = agentItem(run)
       const isOpen = open.includes(id)
       const time = elapsed(run.startedAt, run.endedAt ?? clock)
       const busy = run.status === 'running' ? ` · ${L.toolCalls(run.tools)}${run.lastTool ? ` (${run.lastTool})` : ''}` : ''
@@ -1341,7 +1754,7 @@ export const register: Register = (on, options) => {
             key={`toggle-${id}`}
             plain
             dimColor={run.status === 'done' && !isOpen}
-            label={`${isOpen ? '▾' : '▸'} 🤖 ${AGENT_ICON[run.status]} ${run.description} · ${time}${busy}`}
+            label={`${isOpen ? '▾' : '▸'} 🤖 ${AGENT_ICON[run.status]} ${run.description} · ${time}${busy}${qi !== undefined ? ` · ${qi.id} ${L.queueState(qi.state)}` : ''}`}
             onPress={toggle(id)}
           />
           {isOpen && (
@@ -1438,9 +1851,6 @@ export const register: Register = (on, options) => {
     )
     const parkedGroups = groupParked(parkedAll, here.repo, here.sessionId)
 
-    const asks = list.flatMap(t =>
-      t.status === 'done' ? [] : (t.asks ?? []).map(ask => ({ topic: t, ask })),
-    )
     const order: TopicStatus[] = ['doing', 'waiting', 'blocked', 'todo', 'done']
     const sorted = [...list].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status))
     const loose = runs.filter(run => run.topic === undefined || !list.some(t => t.id === run.topic))
@@ -1462,34 +1872,72 @@ export const register: Register = (on, options) => {
             onPress={() => acceptOffer($, o.id)}
           />
         ))}
-        {list.length === 0 && sessionSummary === '' && testingList.length + createdList.length + mergeList.length + changeList.length === 0 && (
+        {list.length === 0 && qd.items.length === 0 && sessionSummary === '' && testingList.length + createdList.length + mergeList.length + changeList.length === 0 && (
           <Text dimColor>{L.empty}</Text>
         )}
 
-        {asksOnTop && asks.length > 0 && section(L.needsYou, asks.length)}
-        {(asksOnTop ? asks : []).map(({ topic, ask }, i) => (
-          <Box key={`ask-${i}`} flexDirection="column">
-            <Button
-              key={`ask-btn-${i}`}
-              plain
-              label={`? ${clean(askText(ask))}`}
-              onPress={reveal(topic.id)}
-            />
-            {askOptions(ask).length > 0 && (
-              <Box flexDirection="row" flexWrap="wrap" marginLeft={2}>
-                {askOptions(ask).map((opt, j) => (
-                  <Button
-                    key={`ask-opt-${i}-${j}`}
-                    plain
-                    label={`[ ${clean(opt.label)} ]${putMark(`ask-${i}-${j}`)} `}
-                    onPress={(press: { surface: string }) => putText(`ask-${i}-${j}`, optionReply(opt), 'auto', press)}
-                  />
-                ))}
-              </Box>
-            )}
-            <Text dimColor>
-              {'    '}← {topic.id}. {topic.title}
+        {asksOnTop && reviewing !== undefined && section(L.queueNow, 1)}
+        {asksOnTop && reviewing !== undefined && (
+          <Box key={`queue-now-${reviewing.id}`} flexDirection="column">
+            <Text bold>
+              {reviewing.id} · {clean(reviewing.title)}
+              {flags(reviewing)}
             </Text>
+            {topicTag(reviewing) !== '' && <Text dimColor>{topicTag(reviewing).trim()}</Text>}
+            {queueBody(reviewing)}
+            {unhandled(reviewing) > 0 ? (
+              <Text color="warning">
+                {L.queueReplied(
+                  clean((reviewing.replies[reviewing.replies.length - 1]?.text ?? '').replace(/\s+/g, ' ').slice(0, 40)),
+                  hhmm(reviewing.replies[reviewing.replies.length - 1]?.at ?? 0),
+                )}
+              </Text>
+            ) : (
+              <Text color="warning">⏳ {L.queueWaiting}</Text>
+            )}
+          </Box>
+        )}
+
+        {asksOnTop && waiting.length > 0 && section(L.queueNew, waiting.length)}
+        {(asksOnTop ? waiting : []).map(item => {
+          const isExpanded = open.includes(`q-${item.id}`)
+          return (
+            <Box key={`queue-${item.id}`} flexDirection="column">
+              <Box flexDirection="row">
+                <Button
+                  key={`qtoggle-${item.id}`}
+                  plain
+                  label={`${isExpanded ? '▾' : '▸'} ⬜ ${item.id} · ${clean(item.title)}${flags(item)}`}
+                  onPress={toggle(`q-${item.id}`)}
+                />
+                <Button
+                  key={`qgo-${item.id}`}
+                  plain
+                  dimColor
+                  label={` [ ${L.queueGo(item.id)} ]${putMark(`qgo-${item.id}`)}`}
+                  onPress={(press: { surface: string }) => putText(`qgo-${item.id}`, L.queueGo(item.id), 'auto', press)}
+                />
+              </Box>
+              {isExpanded && (
+                <Box flexDirection="column" marginLeft={4}>
+                  {topicTag(item) !== '' && <Text dimColor>{topicTag(item).trim()}</Text>}
+                  {queueBody(item)}
+                </Box>
+              )}
+            </Box>
+          )
+        })}
+
+        {asksOnTop && reviewed.length > 0 && fold('qdone', L.queueDone, reviewed.length)}
+        {(asksOnTop && !isFolded('qdone') ? reviewed : []).map(item => (
+          <Box key={`queue-done-${item.id}`} flexDirection="row">
+            <Text color="subtle">{item.state === 'done' ? '✓ ' : '⊘ '}</Text>
+            <Box flexShrink={1}>
+              <Text dimColor>
+                {item.id} · {clean(item.title)} · {item.state === 'done' ? L.queueDecided : L.queueSkipped}:{' '}
+                {clean(item.state === 'done' ? (item.decision ?? '') : (item.reason ?? ''))}
+              </Text>
+            </Box>
           </Box>
         ))}
 

@@ -57,6 +57,45 @@ export type AgentRun = {
   summary?: string[]
 }
 
+// Review queue: everything the user still has to go through, one item at a time.
+// new: not reviewed yet · asking: being gone through with the user now (at most one) · done: reviewed · dropped: needs no review
+export type QueueState = 'new' | 'asking' | 'done' | 'dropped'
+
+export type QueueItem = {
+  // R1, R2, ... only ever increasing, never reused
+  id: string
+  // agent: a subagent's result (queued automatically) · claude: a question Claude raised itself
+  source: 'agent' | 'claude'
+  title: string
+  topic?: string
+  agentId?: string
+  runKey?: string
+  // how the agent ended, when it did not complete
+  outcome?: 'failed' | 'stopped'
+  // the agent's own text, cut to a limit
+  report?: string
+  // short result points, written by Claude
+  points?: string[]
+  question?: string
+  // the ask text this item was made from (set_topics asks[]), the dedupe key even after the question is reworded
+  askText?: string
+  options?: AskOption[]
+  urgent?: boolean
+  // an agent result that arrived but no model request has been made since
+  unsent?: true
+  state: QueueState
+  // the user's own words while the item was being asked
+  // unsent: arrived, but no model request has been made since (so the model has not seen it yet)
+  replies: { text: string; at: number; unsent?: true }[]
+  // how many of the replies Claude has already dealt with (kept the item open after them)
+  seen?: number
+  decision?: string
+  reason?: string
+  createdAt: number
+  askedAt?: number
+  closedAt?: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'task-tracker': {
@@ -65,6 +104,8 @@ declare module 'claude-code' {
       updatedAt: string
       expanded: string[]
       agents: AgentRun[]
+      // items, id counter, this round's flags and whether old asks were already moved in, all in one atom so they change together
+      queue: { items: QueueItem[]; seq: number; round: { handled: boolean; closedAsking: boolean; paused: boolean }; migrated: boolean }
       summary: string
       testing: SessionLink[]
       created: SessionLink[]

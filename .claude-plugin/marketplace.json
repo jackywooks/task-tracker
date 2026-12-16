@@ -6,7 +6,7 @@
     {
       "name": "task-tracker",
       "source": "./",
-      "description": "Side pane recording the session: one card per topic, questions for you on top, agents with their results"
+      "description": "Side pane recording the session: one card per topic, a review queue gone through with you one item at a time, agents with their results"
     }
   ]
 }

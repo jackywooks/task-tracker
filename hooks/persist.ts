@@ -1,6 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 
-import type { AgentRun, LocalChange, SessionLink, Topic } from '../types'
+import type { AgentRun, LocalChange, QueueItem, SessionLink, Topic } from '../types'
+
+import { isOpen, migrateAsks, toQueueData } from './queue'
 
 // Pane persistence. The pane lives in `$.state` (in memory, gone when the process restarts); every change is also
 // written to `$.store` under `session:<id>`, and put back into empty atoms when the plugin starts again.
@@ -19,6 +21,10 @@ export type PaneData = {
   merges: SessionLink[]
   changes: LocalChange[]
   agents: AgentRun[]
+  queue: QueueItem[]
+  queueSeq: number
+  // What the model still owes the review queue, recomputed at every save (empty when nothing is owed); an external Stop hook reads it
+  stopReasons: string[]
   closedMerges: string[]
   updatedAt: string
 }
@@ -44,6 +50,9 @@ export const emptyData = (): PaneData => ({
   merges: [],
   changes: [],
   agents: [],
+  queue: [],
+  queueSeq: 0,
+  stopReasons: [],
   closedMerges: [],
   updatedAt: '',
 })
@@ -57,13 +66,16 @@ export function isEmptyData(d: PaneData): boolean {
     d.created.length === 0 &&
     d.merges.length === 0 &&
     d.changes.length === 0 &&
-    d.agents.length === 0
+    d.agents.length === 0 &&
+    d.queue.length === 0
   )
 }
 
 const size = (x: unknown): number => JSON.stringify(x).length
 
-// Trim a record until it fits: agent reports first (the longest text), then the oldest agents, created links, testing links
+// Trim a record until it fits: agent reports first (the longest text), then the reports of reviewed queue items, then
+// the oldest reviewed items, agents, created links, testing links. Unfinished queue items are never removed (their
+// reports are shortened as the very last step, the user's replies are never touched).
 export function capRecord(rec: PaneRecord, max = MAX_RECORD_CHARS): PaneRecord {
   if (size(rec) <= max) return rec
   const out: PaneRecord = { ...rec, trimmed: true, data: { ...rec.data } }
@@ -75,9 +87,21 @@ export function capRecord(rec: PaneRecord, max = MAX_RECORD_CHARS): PaneRecord {
     void _dropped
     return rest
   })
+  const noReport = (i: QueueItem): QueueItem => {
+    const { report: _r, ...rest } = i
+    void _r
+    return rest
+  }
+  d.queue = d.queue.map(i => (isOpen(i) ? i : noReport(i)))
+  while (size(out) > max && d.queue.some(i => !isOpen(i))) {
+    const at = d.queue.findIndex(i => !isOpen(i))
+    d.queue = d.queue.filter((_, k) => k !== at)
+  }
   for (const key of ['agents', 'created', 'testing'] as const) {
     while (size(out) > max && d[key].length > 0) d[key] = d[key].slice(1) as never
   }
+  d.queue = d.queue.map(i => (size(out) > max && i.report !== undefined && i.report.length > 500 ? { ...i, report: i.report.slice(0, 500) } : i))
+  d.queue = d.queue.map(i => (size(out) > max ? noReport(i) : i))
 
   return out
 }
@@ -90,6 +114,10 @@ export function toRecord(raw: unknown): PaneRecord | undefined {
   const o = raw as Record<string, unknown>
   if (o.v !== 1 || typeof o.savedAt !== 'number' || !o.data || typeof o.data !== 'object') return undefined
   const d = o.data as Record<string, unknown>
+  const topics = arr<Topic>(d.topics)
+  const q = toQueueData(d.queue, d.queueSeq, undefined, Array.isArray(d.queue))
+  // a record from before the queue existed: the asks of its unfinished topics move into the queue (once: the next save has a queue)
+  if (!Array.isArray(d.queue)) migrateAsks(q, Date.now(), topics)
   const rec: PaneRecord = {
     v: 1,
     repo: text(o.repo),
@@ -97,7 +125,7 @@ export function toRecord(raw: unknown): PaneRecord | undefined {
     sessionName: text(o.sessionName),
     savedAt: o.savedAt,
     data: {
-      topics: arr<Topic>(d.topics),
+      topics,
       now: text(d.now),
       summary: text(d.summary),
       testing: arr<SessionLink>(d.testing),
@@ -105,6 +133,9 @@ export function toRecord(raw: unknown): PaneRecord | undefined {
       merges: arr<SessionLink>(d.merges),
       changes: arr<LocalChange>(d.changes),
       agents: arr<AgentRun>(d.agents),
+      queue: q.items,
+      queueSeq: q.seq,
+      stopReasons: arr<string>(d.stopReasons),
       closedMerges: arr<string>(d.closedMerges),
       updatedAt: text(d.updatedAt),
     },

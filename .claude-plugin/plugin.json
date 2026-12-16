@@ -1,7 +1,7 @@
 {
   "name": "task-tracker",
-  "version": "0.11.0",
-  "description": "Side pane that records the current session: one card per topic (what was decided, produced, still pending), questions for you on top, a session summary, URLs under test and links to what was created, subagents with their results, and parked prompts (questions saved to ask later, shared by all repos)",
+  "version": "0.12.0",
+  "description": "Side pane that records the current session: one card per topic (what was decided, produced, still pending), a review queue (subagent results and questions, gone through with you one at a time), a session summary, URLs under test and links to what was created, subagents with their results, and parked prompts (questions saved to ask later, shared by all repos)",
   "keywords": [
     "panel",
     "topics",
@@ -36,8 +36,14 @@
     },
     "asksOnTop": {
       "type": "boolean",
-      "title": "Show questions on top",
-      "description": "Collect every open question for you in a \"Needs you\" section at the top of the pane.",
+      "title": "Show review queue on top",
+      "description": "Show the review queue (the item being gone through, the ones waiting for you, the reviewed ones) at the top of the pane.",
+      "default": true
+    },
+    "enforceQueue": {
+      "type": "boolean",
+      "title": "Enforce the review queue",
+      "description": "Write what Claude still owes the review queue (results without points, your reply not dealt with, the next item not asked) into the saved pane record as data.stopReasons, for a Stop hook of your own to read. Off: always empty.",
       "default": true
     },
     "showSummary": {

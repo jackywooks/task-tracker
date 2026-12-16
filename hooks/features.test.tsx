@@ -36,27 +36,33 @@ test('cleanup button shows only for cleanup:true entries', async ($, on) => {
   await ui.unmount()
 })
 
-test('ask options render as buttons, plain string asks keep working', async ($, on) => {
+test('queue options render as buttons, a plain question keeps working', async ($, on) => {
   on('store.get', () => ({ value: [] }))
   on(
     'state.get',
     seed({
-      topics: [
+      queue: [
+        { id: 'R1', source: 'claude', title: 'plain question', question: 'plain question', topic: '1', state: 'new', replies: [], createdAt: 1 },
         {
-          id: '1',
-          title: 'T1',
-          status: 'waiting',
-          asks: ['plain question', { question: 'which one?', options: [{ label: 'A (recommended)', reply: 'go A' }, { label: 'B' }] }],
+          id: 'R2',
+          source: 'claude',
+          title: 'which one?',
+          question: 'which one?',
+          topic: '1',
+          state: 'asking',
+          replies: [],
+          createdAt: 2,
+          options: [{ label: 'A (recommended)', reply: 'go A' }, { label: 'B' }],
         },
       ],
     }),
   )
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
 
-  expect(await ui.find({ type: 'Button', label: /plain question/ })).toBeDefined()
-  expect(await ui.find({ type: 'Button', label: /which one/ })).toBeDefined()
-  expect(await ui.find({ type: 'Button', label: /A \(recommended\)/ })).toBeDefined()
-  expect(await ui.find({ type: 'Button', label: /\[ B \]/ })).toBeDefined()
+  const labels = (await ui.findAll({ type: 'Button' })).map(b => String(b.text ?? ''))
+  expect(labels.some(t => /plain question/.test(t))).toBe(true)
+  expect(labels.some(t => /A \(recommended\)/.test(t))).toBe(true)
+  expect(labels.some(t => /\[ B \]/.test(t))).toBe(true)
   await ui.unmount()
 })
 
