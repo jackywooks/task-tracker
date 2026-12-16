@@ -1,6 +1,6 @@
 {
   "name": "task-tracker",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Side pane that records the current session: one card per topic (what was decided, produced, still pending), a review queue (subagent results and questions, gone through with you one at a time), a session summary, URLs under test and links to what was created, subagents with their results, and parked prompts (questions saved to ask later, shared by all repos)",
   "keywords": [
     "panel",
