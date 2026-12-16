@@ -41,6 +41,9 @@ import {
 } from './queue'
 import type { QueueData } from './queue'
 
+import { queueItemText, stripFences, topicText } from './copytext'
+import type { CopyLabels } from './copytext'
+
 import type { AgentRun, AgentRunStatus, Ask, LocalChange, QueueItem, QueueState, SessionLink, Topic, TopicStatus } from '../types'
 
 const PANE = 'task-tracker'
@@ -81,7 +84,7 @@ const restoredNote = atom({ plugin: 'task-tracker', key: 'restoredNote' } as con
 const saveWarning = atom({ plugin: 'task-tracker', key: 'saveWarning' } as const, false)
 const restoreOffer = atom({ plugin: 'task-tracker', key: 'restoreOffer' } as const, [])
 
-const FOLDED_BY_DEFAULT = ['changes', 'qdone']
+const FOLDED_BY_DEFAULT = ['changes', 'qdone', 'tdone']
 
 const AGENT_KEEP = 20
 
@@ -346,6 +349,8 @@ const LABELS = {
     queueStopped: 'agent stopped',
     queueDecided: 'decided',
     queueSkipped: 'not needed',
+    ctx: { now: 'Now', background: 'Background', decided: 'Decided', pending: 'Still open', asks: 'Questions for you', outputs: 'Outputs', points: 'Points', question: 'Question', options: 'Options', replies: 'Your replies', decision: 'Decision', reason: 'Not needed because', report: 'Full report' } satisfies CopyLabels,
+    doneTopics: 'Done',
     topics: 'Topics',
     summary: 'Summary',
     testing: 'Testing',
@@ -426,6 +431,8 @@ const LABELS = {
     queueStopped: 'agent 已停止',
     queueDecided: '决定',
     queueSkipped: '不用过',
+    ctx: { now: '现在', background: '背景', decided: '已定', pending: '还差', asks: '待答问题', outputs: '产出', points: '要点', question: '问题', options: '选项', replies: '你的回复', decision: '决定', reason: '不用过的原因', report: '完整报告' } satisfies CopyLabels,
+    doneTopics: '已完成',
     topics: '话题',
     summary: '总结',
     testing: '测试中',
@@ -506,6 +513,8 @@ const LABELS = {
     queueStopped: 'agent 已停止',
     queueDecided: '決定',
     queueSkipped: '不用過',
+    ctx: { now: '現在', background: '背景', decided: '已定', pending: '還差', asks: '待答問題', outputs: '產出', points: '要點', question: '問題', options: '選項', replies: '你的回覆', decision: '決定', reason: '不用過的原因', report: '完整報告' } satisfies CopyLabels,
+    doneTopics: '已完成',
     topics: '話題',
     summary: '總結',
     testing: '測試中',
@@ -1658,6 +1667,26 @@ export const register: Register = (on, options) => {
       return copiedKey === `plain:${key}` ? ` ✓ ${L.copiedMark}` : ''
     }
 
+    // plain-text copy of one card or queue item; shares the copied flash with the Created links
+    const copyText = (key: string, text: string) => async (press: { surface: string }) => {
+      const res = await $.ui.copy({ text, surface: press.surface as never })
+      await update($, copied, () => (res.isCopied ? `plain:${key}` : `!${key}`))
+      $.clock.after(1500, () => {
+        void update($, copied, cur => (cur === `plain:${key}` || cur === `!${key}` ? '' : cur))
+      })
+    }
+    const copyBtn = (key: string, text: string) => (
+      <Button key={`copy-${key}`} plain dimColor label={` ⧉ ${L.copy}${copyMark(key)}`} onPress={copyText(key, text)} />
+    )
+    // multi-line text keeps its line breaks; ``` fence lines are not shown
+    const lines = (text: string, color?: string) => (
+      <Box flexDirection="column">
+        {stripFences(text)
+          .split('\n')
+          .map(line => (line.trim() === '' ? <Text> </Text> : rich(line, color)))}
+      </Box>
+    )
+
     const rich = (text: string, color?: string) => (
       <Text color={color}>
         {segments(text).map(seg => (seg.href ? <Link href={seg.href}>{seg.text}</Link> : seg.text))}
@@ -1853,6 +1882,49 @@ export const register: Register = (on, options) => {
 
     const order: TopicStatus[] = ['doing', 'waiting', 'blocked', 'todo', 'done']
     const sorted = [...list].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status))
+    const active = sorted.filter(t => t.status !== 'done')
+    const doneTopics = sorted.filter(t => t.status === 'done')
+    const topicCard = (t: Topic) => {
+          const isOpen = open.includes(t.id)
+          const mine = runs.filter(run => run.topic === t.id)
+          const running = mine.filter(run => run.status === 'running').length
+          const badge = mine.length > 0 ? ` · 🤖${running > 0 ? `${running}/` : ''}${mine.length}` : ''
+          const isNow = t.id === current && t.status !== 'done'
+          return (
+            <Box key={`topic-${t.id}`} flexDirection="column">
+              <Box flexDirection="row">
+                <Button
+                  key={`toggle-${t.id}`}
+                  plain
+                  dimColor={t.status === 'done' && !isOpen}
+                  label={`${isOpen ? '▾' : '▸'} ${ICON[t.status]} ${t.id}. ${clean(t.title)}${badge}${isNow ? L.now : ''}`}
+                  onPress={toggle(t.id)}
+                />
+                {copyBtn(`topic-${t.id}`, topicText(t, L.ctx))}
+              </Box>
+              {t.line !== undefined && !isOpen && (
+                <Box marginLeft={4}>{rich(t.line, t.status === 'done' ? 'subtle' : undefined)}</Box>
+              )}
+              {isOpen && (
+                <Box flexDirection="column" marginLeft={4} marginBottom={1}>
+                  {t.line !== undefined && hang(L.line, 'claude', t.line)}
+                  {t.background !== undefined && (
+                    <Box flexDirection="row">
+                      <Text color="subtle">{L.bg}</Text>
+                      <Box flexShrink={1}>{lines(t.background)}</Box>
+                    </Box>
+                  )}
+                  {group(L.decided, 'success', t.decided)}
+                  {group(L.outputs, 'success', t.outputs)}
+                  {group(L.pending, 'warning', t.pending)}
+                  {group(L.asks, 'warning', t.asks?.map(askText), '? ')}
+                  {mine.map(run => agentRow(run, 0))}
+                </Box>
+              )}
+            </Box>
+          )
+    }
+
     const loose = runs.filter(run => run.topic === undefined || !list.some(t => t.id === run.topic))
     const done = list.filter(t => t.status === 'done').length
 
@@ -1879,10 +1951,13 @@ export const register: Register = (on, options) => {
         {asksOnTop && reviewing !== undefined && section(L.queueNow, 1)}
         {asksOnTop && reviewing !== undefined && (
           <Box key={`queue-now-${reviewing.id}`} flexDirection="column">
-            <Text bold>
-              {reviewing.id} · {clean(reviewing.title)}
-              {flags(reviewing)}
-            </Text>
+            <Box flexDirection="row">
+              <Text bold>
+                {reviewing.id} · {clean(reviewing.title)}
+                {flags(reviewing)}
+              </Text>
+              {copyBtn(`queue-${reviewing.id}`, queueItemText(reviewing, L.ctx))}
+            </Box>
             {topicTag(reviewing) !== '' && <Text dimColor>{topicTag(reviewing).trim()}</Text>}
             {queueBody(reviewing)}
             {unhandled(reviewing) > 0 ? (
@@ -1917,6 +1992,7 @@ export const register: Register = (on, options) => {
                   label={` [ ${L.queueGo(item.id)} ]${putMark(`qgo-${item.id}`)}`}
                   onPress={(press: { surface: string }) => putText(`qgo-${item.id}`, L.queueGo(item.id), 'auto', press)}
                 />
+                {copyBtn(`queue-${item.id}`, queueItemText(item, L.ctx))}
               </Box>
               {isExpanded && (
                 <Box flexDirection="column" marginLeft={4}>
@@ -1938,6 +2014,7 @@ export const register: Register = (on, options) => {
                 {clean(item.state === 'done' ? (item.decision ?? '') : (item.reason ?? ''))}
               </Text>
             </Box>
+            {copyBtn(`queue-${item.id}`, queueItemText(item, L.ctx))}
           </Box>
         ))}
 
@@ -2110,39 +2187,10 @@ export const register: Register = (on, options) => {
           </Box>
         ))}
 
-        {list.length > 0 && section(L.topics, list.length)}
-        {sorted.map(t => {
-          const isOpen = open.includes(t.id)
-          const mine = runs.filter(run => run.topic === t.id)
-          const running = mine.filter(run => run.status === 'running').length
-          const badge = mine.length > 0 ? ` · 🤖${running > 0 ? `${running}/` : ''}${mine.length}` : ''
-          const isNow = t.id === current && t.status !== 'done'
-          return (
-            <Box key={`topic-${t.id}`} flexDirection="column">
-              <Button
-                key={`toggle-${t.id}`}
-                plain
-                dimColor={t.status === 'done' && !isOpen}
-                label={`${isOpen ? '▾' : '▸'} ${ICON[t.status]} ${t.id}. ${clean(t.title)}${badge}${isNow ? L.now : ''}`}
-                onPress={toggle(t.id)}
-              />
-              {t.line !== undefined && !isOpen && (
-                <Box marginLeft={4}>{rich(t.line, t.status === 'done' ? 'subtle' : undefined)}</Box>
-              )}
-              {isOpen && (
-                <Box flexDirection="column" marginLeft={4} marginBottom={1}>
-                  {t.line !== undefined && hang(L.line, 'claude', t.line)}
-                  {t.background !== undefined && hang(L.bg, 'subtle', t.background)}
-                  {group(L.decided, 'success', t.decided)}
-                  {group(L.outputs, 'success', t.outputs)}
-                  {group(L.pending, 'warning', t.pending)}
-                  {group(L.asks, 'warning', t.asks?.map(askText), '? ')}
-                  {mine.map(run => agentRow(run, 0))}
-                </Box>
-              )}
-            </Box>
-          )
-        })}
+        {active.length > 0 && section(L.topics, active.length)}
+        {active.map(topicCard)}
+        {doneTopics.length > 0 && fold('tdone', L.doneTopics, doneTopics.length)}
+        {(isFolded('tdone') ? [] : doneTopics).map(topicCard)}
 
         {loose.length > 0 && section(L.otherAgents, loose.length)}
         {loose.map(run => agentRow(run, 0))}
